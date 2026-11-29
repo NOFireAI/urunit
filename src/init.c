@@ -43,6 +43,7 @@
 //   step               init                      vz-init
 //   /proc /sys /dev    mount                     mount
 //   /urunc-epoch       set the clock             set the clock
+//   /urunc-hostname    set the host name         set the host name
 //   /urunc-rosetta     register Rosetta          register Rosetta
 //   root               root= of the cmdline, or  virtiofs tag rootfs
 //                      /dev/vda (ext4) when hull
@@ -657,6 +658,27 @@ static void init_set_clock(const struct init_ctx *c)
 		init_log(c, "could not set the clock: %s", strerror(errno));
 }
 
+// Sets the kernel's host name from /urunc-hostname, up to the first blank.
+// The kernel takes it from ip= on a static network only; with ip=dhcp or no
+// network it is the address or "(none)". A name the kernel refuses does not
+// stop the boot.
+static void init_set_hostname(const struct init_ctx *c)
+{
+	size_t len;
+	char *buf = init_slurp(c, "/urunc-hostname", &len);
+	size_t n = 0;
+
+	if (buf == NULL)
+		return;
+	while (n < len && buf[n] != '\n' && buf[n] != ' ' && buf[n] != '\t')
+		n++;
+	if (n == 0 || n > 64)
+		init_log(c, "ignoring a malformed /urunc-hostname");
+	else if (c->ops->set_hostname(buf, n) != 0)
+		init_log(c, "could not set the host name: %s", strerror(errno));
+	free(buf);
+}
+
 static int init_rosetta(const struct init_ctx *c)
 {
 	const struct sysops *ops = c->ops;
@@ -1233,6 +1255,7 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 
 	// The clock comes first, before anything checks a certificate.
 	init_set_clock(&c);
+	init_set_hostname(&c);
 	if (init_rosetta(&c))
 		return 1;
 

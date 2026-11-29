@@ -35,6 +35,7 @@ struct sysops {
 	int (*write_file)(const char *path, const void *buf, size_t len);
 	int (*symlink)(const char *target, const char *path);
 	int (*set_clock)(time_t epoch);
+	int (*set_hostname)(const char *name, size_t len);
 	int (*setenv)(const char *key, const char *val);
 	// Returns 0 when path exists and is executable.
 	int (*access_x)(const char *path);

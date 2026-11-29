@@ -202,6 +202,11 @@ static int fake_set_clock(time_t epoch)
 	return fake_record("set_clock %lld", (long long)epoch);
 }
 
+static int fake_set_hostname(const char *name, size_t len)
+{
+	return fake_record("set_hostname %.*s", (int)len, name);
+}
+
 static int fake_setenv(const char *key, const char *val)
 {
 	return fake_record("setenv %s %s", key, val);
@@ -277,6 +282,7 @@ static const struct sysops fake_ops = {
 	.write_file = fake_write_file,
 	.symlink = fake_symlink,
 	.set_clock = fake_set_clock,
+	.set_hostname = fake_set_hostname,
 	.setenv = fake_setenv,
 	.access_x = fake_access_x,
 	.exists = fake_exists,
@@ -505,6 +511,7 @@ static void test_init_hull_block(void)
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
 		    "set_clock 1760000000",
+		    "set_hostname box",
 		    "mkdir_p /mnt/rosetta 755",
 		    "mkdir_p /proc/sys/fs/binfmt_misc 755",
 		    "mount rosetta /mnt/rosetta virtiofs 0 -",
@@ -701,6 +708,7 @@ static void test_vz_full(void)
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
 		    "set_clock 1760000000",
+		    "set_hostname box",
 		    "mkdir_p /mnt/rosetta 755",
 		    "mkdir_p /proc/sys/fs/binfmt_misc 755",
 		    "mount rosetta /mnt/rosetta virtiofs 0 -",
@@ -960,6 +968,42 @@ static void test_default_hosts(void)
 	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
 			      &out_argc, &out), 0);
 	CHECK(fake_written("/newroot/etc/hosts") == NULL);
+	free_argv(out);
+}
+
+// /urunc-hostname sets the kernel's host name up to the first blank, and a
+// name the kernel would refuse is logged and skipped.
+static void test_set_hostname(void)
+{
+	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char **out = NULL;
+	int out_argc = 0;
+
+	fake_reset();
+	fake_add("/urunc-rootfs-direct", "", 0);
+	fake_add("/urunc-hostname", "claude-tassos-1a2b3c4d extra\n", 0);
+	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+			      &out_argc, &out), 0);
+	CHECK(strstr(fake_calls, "set_hostname claude-tassos-1a2b3c4d\n") !=
+	      NULL);
+	free_argv(out);
+
+	fake_reset();
+	fake_add("/urunc-rootfs-direct", "", 0);
+	fake_add("/urunc-hostname",
+		 "a123456789b123456789c123456789d123456789"
+		 "e123456789f123456789g12345\n", 0);
+	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+			      &out_argc, &out), 0);
+	CHECK(strstr(fake_calls, "set_hostname") == NULL);
+	CHECK(strstr(fake_console, "malformed /urunc-hostname") != NULL);
+	free_argv(out);
+
+	fake_reset();
+	fake_add("/urunc-rootfs-direct", "", 0);
+	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+			      &out_argc, &out), 0);
+	CHECK(strstr(fake_calls, "set_hostname") == NULL);
 	free_argv(out);
 }
 
@@ -1351,6 +1395,7 @@ int run_init_tests(void)
 	test_init_hull_block_no_root();
 	test_vz_direct();
 	test_default_hosts();
+	test_set_hostname();
 	test_overlay_markers();
 	test_dev_by_serial();
 	test_vz_overlay_block();

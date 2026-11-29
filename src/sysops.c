@@ -168,6 +168,11 @@ static int sysops_set_clock(time_t epoch)
 	return clock_settime(CLOCK_REALTIME, &ts);
 }
 
+static int sysops_set_hostname(const char *name, size_t len)
+{
+	return sethostname(name, len);
+}
+
 static int sysops_setenv(const char *key, const char *val)
 {
 	return setenv(key, val, 1);
@@ -355,6 +360,7 @@ const struct sysops sysops_real = {
 	.write_file = sysops_write_file,
 	.symlink = sysops_symlink,
 	.set_clock = sysops_set_clock,
+	.set_hostname = sysops_set_hostname,
 	.setenv = sysops_setenv,
 	.access_x = sysops_access_x,
 	.exists = sysops_exists,
