@@ -15,8 +15,8 @@
 // urunit is the only guest binary of a generic container boot. It runs as
 // the early init of the initrd, as the supervisor (PID 1) of the container
 // application and as the exec agent. The name it runs under selects the
-// role: /init and /vz-init are symlinks to /urunit in the initrd, and the
-// supervisor starts the agent with fork() and no exec.
+// role: /init is a symlink to /urunit in the initrd, and the supervisor
+// starts the agent with fork() and no exec.
 //
 // Symbol names. Every non-static symbol of the new files carries the prefix
 // of its file: init_, sysops_, agent_, proto_, agentlog_ or urunit_. The
@@ -32,7 +32,6 @@
 enum urunit_mode {
 	URUNIT_MODE_SUPERVISE,
 	URUNIT_MODE_INIT,
-	URUNIT_MODE_VZ_INIT,
 	URUNIT_MODE_AGENT,
 	URUNIT_MODE_SIGNAL,
 };
@@ -44,15 +43,15 @@ static const char URUNIT_STAGED_BIN[] = "/run/urunc/urunit";
 static const char URUNIT_STAGED_CONF[] = "/run/urunc/urunit.conf";
 
 // Returns the mode for the program name argv0 and the value of URUNIT_MODE.
-// A known env_mode (init, vz-init, agent, supervise, signal) wins. Otherwise the
-// base name of argv0 decides: init, vz-init and urunit-agent select their
-// mode and any other name selects URUNIT_MODE_SUPERVISE.
+// A known env_mode (init, agent, supervise, signal) wins. Otherwise the base
+// name of argv0 decides: init and urunit-agent select their mode and any
+// other name selects URUNIT_MODE_SUPERVISE.
 enum urunit_mode urunit_mode_from(const char *argv0, const char *env_mode);
 
-// Runs the early init for mode and then the supervisor in the same process.
-// It returns only on failure, with a non-zero value. As PID 1, main exits
-// with it and the kernel panics.
-int init_main(enum urunit_mode mode, int argc, char **argv);
+// Runs the early init and then the supervisor in the same process. It
+// returns only on failure, with a non-zero value. As PID 1, main exits with
+// it and the kernel panics.
+int init_main(int argc, char **argv);
 
 // Runs argv[1..] as the container application and supervises it. It
 // returns only on error. Otherwise it reboots or powers off the guest.

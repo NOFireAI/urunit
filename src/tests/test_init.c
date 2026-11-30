@@ -378,9 +378,16 @@ static void free_argv(char **argv)
 
 #define STAGE_CONF                                                     \
 	"copy /urunit.conf /newroot/run/urunc/urunit.conf 600",        \
-	"setenv URUNIT_CONFIG /run/urunc/urunit.conf",                 \
+	"setenv URUNIT_CONFIG /run/urunc/urunit.conf"
+
+// /newroot/tmp with urunit.conf and without it.
+#define TMP_TMPFS                                                      \
 	"mkdir_p /newroot/tmp 755",                                    \
 	"mount tmpfs /newroot/tmp tmpfs nosuid,nodev mode=1777"
+
+#define TMP_CHMOD                                                      \
+	"mkdir_p /newroot/tmp 755",                                    \
+	"chmod /newroot/tmp 1777"
 
 #define CHMOD_NET                                                      \
 	"chmod /newroot/etc/resolv.conf 644",                          \
@@ -419,7 +426,11 @@ static void free_argv(char **argv)
 	"upperdir=/run/urunc-overlay/upper,"                           \
 	"workdir=/run/urunc-overlay/work"
 
-// Scenario 1: a Linux host with a virtiofs root and urunit.conf.
+// The kernel command line of hull's virtiofs root on Vz and hvi.
+#define VZ_CMDLINE "console=hvc0 rdinit=/init root=rootfs rootfstype=virtiofs"
+
+// Scenario 1: a Linux host with a virtiofs root and urunit.conf. Without
+// hull's files the root keeps its own resolver, whatever /proc/net/pnp holds.
 static void test_init_linux_virtiofs(void)
 {
 	char *argv[] = { "/init", "/bin/sh", "-c", "x", NULL };
@@ -429,7 +440,8 @@ static void test_init_linux_virtiofs(void)
 
 	fake_reset();
 	fake_add("/urunit.conf", "UES:\nPATH=/usr/bin\nUEE:\n", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 4, argv,
+	fake_add("/proc/net/pnp", "nameserver 10.0.0.1\n", 0);
+	rc = init_run(&fake_ops, 4, argv,
 		      "panic=-1 console=ttyS0 root=fs0 rw rootfstype=virtiofs "
 		      "ip=10.0.0.2::10.0.0.1:255.255.255.0:urunc:eth0:off "
 		      "rdinit=/init -- /bin/sh -c x",
@@ -438,14 +450,28 @@ static void test_init_linux_virtiofs(void)
 	CHECK_CALLS(EARLY_MOUNTS,
 		    "mkdir_p /newroot 755",
 		    "mount fs0 /newroot virtiofs 0 -",
+		    TMP_TMPFS,
+		    DEFAULT_HOSTS,
 		    STAGE_BIN,
 		    STAGE_CONF,
-		    DEFAULT_HOSTS,
 		    MOVE_MOUNTS,
 		    "switch_root /newroot");
 	if (rc == 0)
 		CHECK_ARGV(out, out_argc, "urunit", "/bin/sh", "-c", "x");
 	CHECK_EQ_STR(fake_console, "");
+	free_argv(out);
+
+	// A network file in the initrd still leaves the resolver to the root.
+	fake_reset();
+	out = NULL;
+	fake_add("/urunit.conf", "UES:\nUEE:\n", 0);
+	fake_add("/urunc-hosts", "10.0.0.2 box\n", 0);
+	fake_add("/proc/net/pnp", "nameserver 10.0.0.1\n", 0);
+	rc = init_run(&fake_ops, 4, argv,
+		      "root=fs0 rootfstype=virtiofs", &out_argc, &out);
+	CHECK_EQ_INT(rc, 0);
+	CHECK(strstr(fake_calls, "copy /urunc-hosts /newroot/etc/hosts") != NULL);
+	CHECK(fake_written("/newroot/etc/resolv.conf") == NULL);
 	free_argv(out);
 }
 
@@ -461,7 +487,7 @@ static void test_init_command_from_config(void)
 
 	fake_reset();
 	fake_add("/urunit.conf", "UCS\0ARC:1\0ARV:/bin/true\0UCE\0", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 1, argv,
+	rc = init_run(&fake_ops, 1, argv,
 		      "panic=-1 console=ttyS0 root=fs0 rw rootfstype=virtiofs "
 		      "rdinit=/init", &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
@@ -472,7 +498,7 @@ static void test_init_command_from_config(void)
 
 	fake_reset();
 	out = NULL;
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 1, argv,
+	rc = init_run(&fake_ops, 1, argv,
 		      "panic=-1 console=ttyS0 root=fs0 rw rootfstype=virtiofs "
 		      "rdinit=/init", &out_argc, &out);
 	CHECK(rc != 0);
@@ -504,7 +530,7 @@ static void test_init_hull_block(void)
 	fake_add("/urunc-rosetta", "", 0);
 	fake_add("/newroot/usr/bin/bash", "", 1);
 	fake_add("/newroot/bin/bash", "", 1);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 1, argv,
+	rc = init_run(&fake_ops, 1, argv,
 		      "console=ttyAMA0 root=/dev/vda rw rootfstype=ext4 "
 		      "rootflags=noatime,data=ordered",
 		      &out_argc, &out);
@@ -521,17 +547,18 @@ static void test_init_hull_block(void)
 		    "mkdir_p /lowerroot 755",
 		    "mount /dev/vda /lowerroot ext4 noatime data=ordered",
 		    OVERLAY_CHAIN,
-		    STAGE_BIN,
-		    STAGE_CONF,
-		    "mkdir_p /newroot/data 755",
-		    "mount data /newroot/data virtiofs ro -",
-		    "mkdir_p /newroot/var/cache 755",
-		    "mount cache /newroot/var/cache virtiofs 0 -",
+		    TMP_TMPFS,
 		    "mkdir_p /newroot/etc 755",
 		    "copy /urunc-resolv.conf /newroot/etc/resolv.conf 644",
 		    "copy /urunc-hostname /newroot/etc/hostname 644",
 		    CHMOD_NET,
 		    DEFAULT_HOSTS,
+		    "mkdir_p /newroot/data 755",
+		    "mount data /newroot/data virtiofs ro -",
+		    "mkdir_p /newroot/var/cache 755",
+		    "mount cache /newroot/var/cache virtiofs 0 -",
+		    STAGE_BIN,
+		    STAGE_CONF,
 		    MOVE_MOUNTS,
 		    "setenv URUNIT_POWEROFF 1",
 		    "switch_root /newroot");
@@ -552,7 +579,7 @@ static void test_init_hull_block(void)
 	free_argv(out);
 }
 
-// Scenario 3: no rootfstype= stops init mode before any root mount.
+// Scenario 3: no rootfstype= stops init before any root mount.
 static void test_init_missing_fstype(void)
 {
 	char *argv[] = { "/init", "/bin/true", NULL };
@@ -562,21 +589,21 @@ static void test_init_missing_fstype(void)
 
 	fake_reset();
 	fake_add("/urunit.conf", "", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 2, argv,
+	rc = init_run(&fake_ops, 2, argv,
 		      "console=ttyS0 root=fs0 -- rootfstype=virtiofs",
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 1);
 	CHECK_CALLS(EARLY_MOUNTS);
-	CHECK(strstr(fake_console, "container-init: no root= and "
-				   "rootfstype=") != NULL);
+	CHECK(strstr(fake_console, "init: no root= and rootfstype=") != NULL);
 	CHECK(out == NULL);
 }
 
 // Scenario 3b: hull before the single binary boots its block rootfs with
 // rdinit=/init and no root=. With its /urunc-* files and a /dev/vda, init
 // takes /dev/vda as an ext4 root, as the script init did, and exports
-// /urunc-env. A Linux host, which appends no /urunc-* files, still has to
-// name its root, and so does hull when there is no disk.
+// /urunc-env. With hull's files the network files are prepared as on Vz. A
+// Linux host, which appends no /urunc-* files, still has to name its root,
+// and so does hull when there is no disk.
 static void test_init_hull_block_no_root(void)
 {
 	char *argv[] = { "/init", NULL };
@@ -588,7 +615,7 @@ static void test_init_hull_block_no_root(void)
 	fake_add("/dev/vda", "", 0);
 	fake_add("/urunc-cmd", "/bin/echo\nhello", 0);
 	fake_add("/urunc-env", "PATH=/usr/bin:/bin\nFOO=a=b", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 1, argv,
+	rc = init_run(&fake_ops, 1, argv,
 		      "rdinit=/init console=ttyAMA0", &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
@@ -596,8 +623,11 @@ static void test_init_hull_block_no_root(void)
 		    "mount /dev/vda /newroot ext4 0 -",
 		    "setenv PATH /usr/bin:/bin",
 		    "setenv FOO a=b",
-		    STAGE_BIN,
+		    TMP_CHMOD,
+		    "mkdir_p /newroot/etc 755",
+		    CHMOD_NET,
 		    DEFAULT_HOSTS,
+		    STAGE_BIN,
 		    MOVE_MOUNTS,
 		    "setenv URUNIT_POWEROFF 1",
 		    "switch_root /newroot");
@@ -611,7 +641,7 @@ static void test_init_hull_block_no_root(void)
 	out = NULL;
 	fake_add("/dev/vda", "", 0);
 	fake_add("/urunit.conf", "UCS\0ARC:1\0ARV:/bin/true\0UCE\0", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 1, argv,
+	rc = init_run(&fake_ops, 1, argv,
 		      "rdinit=/init console=ttyS0", &out_argc, &out);
 	CHECK_EQ_INT(rc, 1);
 	CHECK(out == NULL);
@@ -621,7 +651,7 @@ static void test_init_hull_block_no_root(void)
 	fake_reset();
 	out = NULL;
 	fake_add("/urunc-cmd", "/bin/true", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 1, argv,
+	rc = init_run(&fake_ops, 1, argv,
 		      "rdinit=/init console=ttyAMA0", &out_argc, &out);
 	CHECK_EQ_INT(rc, 1);
 	CHECK(out == NULL);
@@ -629,10 +659,11 @@ static void test_init_hull_block_no_root(void)
 	CHECK(strstr(fake_console, "no root= and rootfstype=") != NULL);
 }
 
-// Scenario 4: Vz with a direct root, /urunc-env and DHCP resolver data.
+// Scenario 4: hull's virtiofs root on Vz, mounted directly, with /urunc-env
+// and DHCP resolver data.
 static void test_vz_direct(void)
 {
-	char *argv[] = { "/vz-init", NULL };
+	char *argv[] = { "/init", NULL };
 	const char *resolv = "domain example.com\nnameserver 192.168.64.1\n";
 	const struct fake_write *w;
 	char **out = NULL;
@@ -640,14 +671,13 @@ static void test_vz_direct(void)
 	int rc;
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/urunc-env", "PATH=/usr/bin:/bin\n\n# a comment\n"
 			       "HOME=/root\nFOO=a=b", 0);
 	fake_add("/proc/net/pnp", "#PROTO: DHCP\ndomain example.com\n"
 				  "nameserver 192.168.64.1\n"
 				  "bootserver 192.168.64.1\n", 0);
 	fake_add("/urunc-cmd", "/bin/echo\nhello", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 1, argv, NULL,
+	rc = init_run(&fake_ops, 1, argv, VZ_CMDLINE,
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
@@ -683,14 +713,13 @@ static void test_vz_direct(void)
 // /urunc-resolv.conf wins over /proc/net/pnp.
 static void test_vz_full(void)
 {
-	char *argv[] = { "/vz-init", NULL };
+	char *argv[] = { "/init", NULL };
 	const struct fake_write *reg;
 	char **out = NULL;
 	int out_argc = 0;
 	int rc;
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/urunc-epoch", "1760000000\n", 0);
 	fake_add("/urunc-rosetta", "", 0);
 	fake_add("/urunc-env", "A=b\n", 0);
@@ -703,7 +732,7 @@ static void test_vz_full(void)
 	fake_add("/urunc-hostname", "box\n", 0);
 	fake_add("/urunc-cmd", "bash\n-c\necho hi\n", 0);
 	fake_add("/newroot/usr/bin/bash", "", 1);
-	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 1, argv, NULL,
+	rc = init_run(&fake_ops, 1, argv, VZ_CMDLINE,
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
@@ -746,62 +775,118 @@ static void test_vz_full(void)
 	free_argv(out);
 }
 
-// Scenario 5: Vz with an overlay that cannot be mounted falls back to the
-// direct root.
-static void test_vz_overlay_fallback(void)
+// Scenario 5: hull's virtiofs root under the tmpfs overlay /urunc-overlay
+// asks for, and an overlay that cannot be mounted ends the boot. A direct
+// mount would let the guest write into the image.
+static void test_vz_overlay_fails(void)
 {
-	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char *argv[] = { "/init", "/bin/true", NULL };
 	char **out = NULL;
 	int out_argc = 0;
 	int rc;
 
 	fake_reset();
-	fake_fail[0] = "mount overlay ";
-	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
-		      &out_argc, &out);
+	fake_add("/urunc-overlay", "", 0);
+	rc = init_run(&fake_ops, 2, argv, VZ_CMDLINE, &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
 		    "mkdir_p /lowerroot 755",
 		    "mount rootfs /lowerroot virtiofs 0 -",
 		    OVERLAY_CHAIN,
-		    "umount /lowerroot",
-		    "mount rootfs /newroot virtiofs 0 -",
-		    "mkdir_p /newroot/tmp 755",
-		    "chmod /newroot/tmp 1777",
-		    "mkdir_p /newroot/etc 755",
-		    CHMOD_NET,
+		    TMP_CHMOD,
 		    DEFAULT_HOSTS,
 		    STAGE_BIN,
 		    MOVE_MOUNTS,
 		    "switch_root /newroot");
-	CHECK(strstr(fake_console, "vz-init: overlay unavailable") != NULL);
-	if (rc == 0)
-		CHECK_ARGV(out, out_argc, "urunit", "/bin/true");
 	free_argv(out);
+	out = NULL;
+
+	fake_reset();
+	fake_add("/urunc-overlay", "", 0);
+	fake_fail[0] = "mount overlay ";
+	rc = init_run(&fake_ops, 2, argv, VZ_CMDLINE,
+		      &out_argc, &out);
+	CHECK_EQ_INT(rc, 1);
+	CHECK_CALLS(EARLY_MOUNTS,
+		    "mkdir_p /lowerroot 755",
+		    "mount rootfs /lowerroot virtiofs 0 -",
+		    OVERLAY_CHAIN);
+	CHECK(strstr(fake_console, "init: could not mount the overlay over "
+				   "rootfs") != NULL);
+	CHECK(out == NULL);
 }
 
-// Scenario 6: in Vz mode a failed /proc mount is logged and ignored, but
-// a root that cannot be mounted ends the boot.
-static void test_vz_rootfs_fails(void)
+// Scenario 6: on hull's virtiofs root too, every failure ends the boot: a
+// /proc that cannot be mounted, a root, and an export.
+static void test_vz_failures_end_the_boot(void)
 {
-	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char *argv[] = { "/init", "/bin/true", NULL };
 	char **out = NULL;
 	int out_argc = 0;
 	int rc;
 
 	fake_reset();
 	fake_fail[0] = "mount proc ";
-	fake_fail[1] = "mount rootfs ";
-	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	rc = init_run(&fake_ops, 2, argv, VZ_CMDLINE,
+		      &out_argc, &out);
+	CHECK_EQ_INT(rc, 1);
+	CHECK_CALLS("mount proc /proc proc nosuid,nodev,noexec -");
+	CHECK(strstr(fake_console, "init: could not mount /proc") != NULL);
+	CHECK(out == NULL);
+
+	fake_reset();
+	fake_fail[0] = "mount rootfs ";
+	rc = init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 1);
 	CHECK_CALLS(EARLY_MOUNTS,
-		    "mkdir_p /lowerroot 755",
-		    "mount rootfs /lowerroot virtiofs 0 -");
-	CHECK(strstr(fake_console, "vz-init: could not mount /proc") != NULL);
-	CHECK(strstr(fake_console, "vz-init: could not mount virtiofs root "
+		    "mkdir_p /newroot 755",
+		    "mount rootfs /newroot virtiofs 0 -");
+	CHECK(strstr(fake_console, "init: could not mount virtiofs root "
 				   "rootfs") != NULL);
 	CHECK(out == NULL);
+
+	fake_reset();
+	fake_add("/urunc-cmd", "/bin/true", 0);
+	fake_add("/urunc-mounts", "work\t/work\trw\n", 0);
+	fake_fail[0] = "mount work ";
+	rc = init_run(&fake_ops, 1, argv, VZ_CMDLINE,
+		      &out_argc, &out);
+	CHECK_EQ_INT(rc, 1);
+	CHECK(strstr(fake_console, "init: could not mount export work at "
+				   "/work") != NULL);
+	CHECK(strstr(fake_calls, "switch_root") == NULL);
+	CHECK(out == NULL);
+}
+
+// Scenario 6b: urunit.conf on hull's virtiofs root, next to hull's own
+// files. hull can hand init the same urunit.conf a Linux host does.
+static void test_vz_config(void)
+{
+	char *argv[] = { "/init", NULL };
+	char **out = NULL;
+	int out_argc = 0;
+	int rc;
+
+	fake_reset();
+	fake_add("/urunc-cmd", "/bin/true", 0);
+	fake_add("/urunit.conf", "UES:\nUEE:\n", 0);
+	rc = init_run(&fake_ops, 1, argv, VZ_CMDLINE,
+		      &out_argc, &out);
+	CHECK_EQ_INT(rc, 0);
+	CHECK_CALLS(EARLY_MOUNTS,
+		    "mkdir_p /newroot 755",
+		    "mount rootfs /newroot virtiofs 0 -",
+		    TMP_TMPFS,
+		    "mkdir_p /newroot/etc 755",
+		    CHMOD_NET,
+		    DEFAULT_HOSTS,
+		    STAGE_BIN,
+		    STAGE_CONF,
+		    MOVE_MOUNTS,
+		    "setenv URUNIT_POWEROFF 1",
+		    "switch_root /newroot");
+	free_argv(out);
 }
 
 // Scenario 7: the root parameters after "--" belong to the application.
@@ -858,10 +943,10 @@ static void test_init_pnp(void)
 	free(r);
 }
 
-// Scenario 9: init mode exports /urunc-env too. hull appends it for a
-// container boot in both modes, and it is the only place the image's
-// environment travels; a Linux host never appends it (its environment is in
-// urunit.conf).
+// Scenario 9: /init exports /urunc-env too. hull appends it for every
+// container boot, and it is the only place the image's environment travels;
+// a Linux host never appends it (its environment is in urunit.conf). A
+// missing urunit.conf is logged only when there is no /urunc-env either.
 static void test_init_exports_env(void)
 {
 	char *argv[] = { "/init", "/bin/true", NULL };
@@ -871,19 +956,30 @@ static void test_init_exports_env(void)
 
 	fake_reset();
 	fake_add("/urunc-env", "FOO=bar\n", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 2, argv,
+	rc = init_run(&fake_ops, 2, argv,
 		      "root=fs0 rootfstype=virtiofs", &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
 		    "mkdir_p /newroot 755",
 		    "mount fs0 /newroot virtiofs 0 -",
 		    "setenv FOO bar",
-		    STAGE_BIN,
+		    TMP_CHMOD,
+		    "mkdir_p /newroot/etc 755",
+		    CHMOD_NET,
 		    DEFAULT_HOSTS,
+		    STAGE_BIN,
 		    MOVE_MOUNTS,
 		    "setenv URUNIT_POWEROFF 1",
 		    "switch_root /newroot");
-	CHECK(strstr(fake_console, "container-init: no urunit.conf") != NULL);
+	CHECK(strstr(fake_console, "no urunit.conf") == NULL);
+	free_argv(out);
+
+	fake_reset();
+	out = NULL;
+	rc = init_run(&fake_ops, 2, argv,
+		      "root=fs0 rootfstype=virtiofs", &out_argc, &out);
+	CHECK_EQ_INT(rc, 0);
+	CHECK(strstr(fake_console, "init: no urunit.conf") != NULL);
 	free_argv(out);
 }
 
@@ -905,7 +1001,7 @@ static void test_init_env_switches(void)
 	setenv("URUNIT_POWEROFF", "1", 1);
 	setenv("URUNIT_DEFROUTE", "1", 1);
 	fake_reset();
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 2, argv,
+	rc = init_run(&fake_ops, 2, argv,
 		      "root=fs0 rootfstype=virtiofs", &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_EQ_INT(reboot_command(), LINUX_REBOOT_CMD_POWER_OFF);
@@ -914,8 +1010,8 @@ static void test_init_env_switches(void)
 	out = NULL;
 
 	fake_reset();
-	argv[0] = "/vz-init";
-	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	argv[0] = "/init";
+	rc = init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_EQ_INT(reboot_command(), LINUX_REBOOT_CMD_POWER_OFF);
@@ -932,16 +1028,15 @@ static void test_init_env_switches(void)
 // and the boot goes on.
 static void test_default_hosts(void)
 {
-	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char *argv[] = { "/init", "/bin/true", NULL };
 	const struct fake_write *w;
 	char **out = NULL;
 	int out_argc = 0;
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/proc/sys/kernel/hostname", "sandbox\n", 0);
 	fake_fail[0] = "mount cgroup2 ";
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	w = fake_written("/newroot/etc/hosts");
 	CHECK(w != NULL);
@@ -954,18 +1049,16 @@ static void test_default_hosts(void)
 	free_argv(out);
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/urunc-hosts", "10.0.0.2 box\n", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(fake_written("/newroot/etc/hosts") == NULL);
 	CHECK(strstr(fake_calls, "copy /urunc-hosts /newroot/etc/hosts") != NULL);
 	free_argv(out);
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/newroot/etc/hosts", "127.0.0.1 localhost\n", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(fake_written("/newroot/etc/hosts") == NULL);
 	free_argv(out);
@@ -975,33 +1068,30 @@ static void test_default_hosts(void)
 // name the kernel would refuse is logged and skipped.
 static void test_set_hostname(void)
 {
-	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char *argv[] = { "/init", "/bin/true", NULL };
 	char **out = NULL;
 	int out_argc = 0;
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/urunc-hostname", "claude-tassos-1a2b3c4d extra\n", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(strstr(fake_calls, "set_hostname claude-tassos-1a2b3c4d\n") !=
 	      NULL);
 	free_argv(out);
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
 	fake_add("/urunc-hostname",
 		 "a123456789b123456789c123456789d123456789"
 		 "e123456789f123456789g12345\n", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(strstr(fake_calls, "set_hostname") == NULL);
 	CHECK(strstr(fake_console, "malformed /urunc-hostname") != NULL);
 	free_argv(out);
 
 	fake_reset();
-	fake_add("/urunc-rootfs-direct", "", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(strstr(fake_calls, "set_hostname") == NULL);
 	free_argv(out);
@@ -1110,7 +1200,7 @@ static void test_dev_by_serial(void)
 // read-only ext4 disk, the upper a writable one, both found by serial.
 static void test_vz_overlay_block(void)
 {
-	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char *argv[] = { "/init", "/bin/true", NULL };
 	char **out = NULL;
 	int out_argc = 0;
 	int rc;
@@ -1118,11 +1208,12 @@ static void test_vz_overlay_block(void)
 	fake_reset();
 	fake_add("/urunc-rootfs-lower", "block:disk0:ext4\n", 0);
 	fake_add("/urunc-rootfs-upper", "block:disk1\n", 0);
+	fake_add("/urunc-cmd", "/bin/true", 0);
 	fake_add("/sys/block/vda/serial", "disk0", 0);
 	fake_add("/sys/block/vdb/serial", "disk1", 0);
 	fake_add("/dev/vda", "", 0);
 	fake_add("/dev/vdb", "", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	rc = init_run(&fake_ops, 2, argv, "console=hvc0 rdinit=/init",
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_CALLS(EARLY_MOUNTS,
@@ -1136,20 +1227,20 @@ static void test_vz_overlay_block(void)
 		    "mount overlay /newroot overlay 0 lowerdir=/lowerroot,"
 		    "upperdir=/run/urunc-overlay/upper,"
 		    "workdir=/run/urunc-overlay/work",
-		    "mkdir_p /newroot/tmp 755",
-		    "chmod /newroot/tmp 1777",
+		    TMP_CHMOD,
 		    "mkdir_p /newroot/etc 755",
 		    CHMOD_NET,
 		    DEFAULT_HOSTS,
 		    STAGE_BIN,
 		    MOVE_MOUNTS,
+		    "setenv URUNIT_POWEROFF 1",
 		    "switch_root /newroot");
 	free_argv(out);
 
-	// The older upper words, with the lower still on virtiofs.
+	// An upper alone puts the named virtiofs root under an overlay.
 	fake_reset();
 	fake_add("/urunc-rootfs-upper", "virtiofs\n", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(strstr(fake_calls, "mount rootfs /lowerroot virtiofs 0 -\n") !=
 	      NULL);
@@ -1159,7 +1250,7 @@ static void test_vz_overlay_block(void)
 
 	fake_reset();
 	fake_add("/urunc-rootfs-upper", "block", 0);
-	CHECK_EQ_INT(init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
 			      &out_argc, &out), 0);
 	CHECK(strstr(fake_calls, "mount /dev/vda /run/urunc-overlay ext4 0 -\n")
 	      != NULL);
@@ -1167,39 +1258,37 @@ static void test_vz_overlay_block(void)
 }
 
 // Every failure of a block lower or a persistent upper ends the boot, with
-// no fallback to a direct virtiofs root.
+// no fallback to a direct virtiofs root. Without a lower, the root is hull's
+// virtiofs root from the kernel command line.
 static void test_vz_overlay_block_fails(void)
 {
 	static const struct {
 		const char *lower;
 		const char *upper;
-		int direct;
 		const char *fail;
 		const char *msg;
 	} cases[] = {
-		{ "block:disk9:ext4", NULL, 0, NULL,
+		{ "block:disk9:ext4", NULL, NULL,
 		  "no virtio-blk disk with serial disk9 for the lower layer" },
-		{ "block:disk0:ext4", NULL, 1, NULL,
-		  "/urunc-rootfs-direct and /urunc-rootfs-lower are both present" },
-		{ "bogus", NULL, 0, NULL,
+		{ "bogus", NULL, NULL,
 		  "cannot parse /urunc-rootfs-lower: 'bogus'" },
-		{ NULL, "tmpfs", 0, NULL,
+		{ NULL, "tmpfs", NULL,
 		  "cannot parse /urunc-rootfs-upper: 'tmpfs'" },
-		{ "block:disk0:ext4", "block:disk0", 0, NULL,
+		{ "block:disk0:ext4", "block:disk0", NULL,
 		  "the upper layer /dev/vda is also the lower layer" },
-		{ "block:disk0:ext4", "block:disk8", 0, NULL,
+		{ "block:disk0:ext4", "block:disk8", NULL,
 		  "no virtio-blk disk with serial disk8 for the upper layer" },
-		{ "block:disk0:ext4", NULL, 0, "mount /dev/vda /lowerroot",
+		{ "block:disk0:ext4", NULL, "mount /dev/vda /lowerroot",
 		  "could not mount ext4 root /dev/vda" },
-		{ "block:disk0:ext4", "block:disk1", 0,
+		{ "block:disk0:ext4", "block:disk1",
 		  "mount /dev/vdb /run/urunc-overlay",
 		  "could not mount the block upper layer" },
-		{ "block:disk0:ext4", NULL, 0, "mount overlay ",
+		{ "block:disk0:ext4", NULL, "mount overlay ",
 		  "could not mount the overlay over /dev/vda" },
-		{ NULL, "virtiofs", 0, "mount overlay ",
+		{ NULL, "virtiofs", "mount overlay ",
 		  "could not mount the overlay over rootfs" },
 	};
-	char *argv[] = { "/vz-init", "/bin/true", NULL };
+	char *argv[] = { "/init", "/bin/true", NULL };
 	size_t i;
 
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1212,14 +1301,14 @@ static void test_vz_overlay_block_fails(void)
 			fake_add("/urunc-rootfs-lower", cases[i].lower, 0);
 		if (cases[i].upper != NULL)
 			fake_add("/urunc-rootfs-upper", cases[i].upper, 0);
-		if (cases[i].direct)
-			fake_add("/urunc-rootfs-direct", "", 0);
 		fake_add("/sys/block/vda/serial", "disk0", 0);
 		fake_add("/sys/block/vdb/serial", "disk1", 0);
 		fake_add("/dev/vda", "", 0);
 		fake_add("/dev/vdb", "", 0);
 		fake_fail[0] = cases[i].fail;
-		rc = init_run(&fake_ops, URUNIT_MODE_VZ_INIT, 2, argv, NULL,
+		rc = init_run(&fake_ops, 2, argv,
+			      cases[i].lower != NULL ? "console=hvc0"
+						     : VZ_CMDLINE,
 			      &out_argc, &out);
 		if (rc == 0)
 			HARNESS_FAIL("case %zu booted", i);
@@ -1235,8 +1324,8 @@ static void test_vz_overlay_block_fails(void)
 }
 
 // Scenario: urunc's overlay-block root on a Linux host. init takes the
-// layers from the markers, as vz-init does, and keeps its own order: the
-// staged binary and urunit.conf, then the exports.
+// layers from the markers and keeps the one order: /tmp, the exports, then
+// the staged binary and urunit.conf.
 static void test_init_overlay_block(void)
 {
 	char *argv[] = { "/init", "/bin/true", NULL };
@@ -1253,7 +1342,7 @@ static void test_init_overlay_block(void)
 	fake_add("/sys/block/vdb/serial", "disk0", 0);
 	fake_add("/dev/vda", "", 0);
 	fake_add("/dev/vdb", "", 0);
-	rc = init_run(&fake_ops, URUNIT_MODE_INIT, 2, argv,
+	rc = init_run(&fake_ops, 2, argv,
 		      "console=ttyS0 panic=-1 rdinit=/init -- /bin/true",
 		      &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
@@ -1268,11 +1357,12 @@ static void test_init_overlay_block(void)
 		    "mount overlay /newroot overlay 0 lowerdir=/lowerroot,"
 		    "upperdir=/run/urunc-overlay/upper,"
 		    "workdir=/run/urunc-overlay/work",
-		    STAGE_BIN,
-		    STAGE_CONF,
+		    TMP_TMPFS,
+		    DEFAULT_HOSTS,
 		    "mkdir_p /newroot/work/proj 755",
 		    "mount share0 /newroot/work/proj virtiofs 0 -",
-		    DEFAULT_HOSTS,
+		    STAGE_BIN,
+		    STAGE_CONF,
 		    MOVE_MOUNTS,
 		    "switch_root /newroot");
 	if (rc == 0)
@@ -1281,9 +1371,9 @@ static void test_init_overlay_block(void)
 	free_argv(out);
 }
 
-// init refuses what it cannot tell apart: markers next to a root on the
-// command line, and an upper with no lower. A missing disk or a failed
-// mount ends the boot as in vz-init.
+// init refuses what it cannot tell apart: a lower marker next to a root on
+// the command line, and an upper that is the root itself. A missing disk or
+// a failed mount ends the boot.
 static void test_init_overlay_block_fails(void)
 {
 	static const struct {
@@ -1298,8 +1388,8 @@ static void test_init_overlay_block_fails(void)
 		  "/urunc-rootfs-lower and a root on the kernel command line" },
 		{ "block:disk0:ext4", NULL, "rootfstype=virtiofs", NULL,
 		  "/urunc-rootfs-lower and a root on the kernel command line" },
-		{ NULL, "block:disk1", "root=fs0 rootfstype=virtiofs", NULL,
-		  "/urunc-rootfs-upper without /urunc-rootfs-lower" },
+		{ NULL, "block", "root=/dev/vda rootfstype=ext4", NULL,
+		  "the upper layer /dev/vda is also the lower layer" },
 		{ "block:disk9:ext4", "block:disk1", "", NULL,
 		  "no virtio-blk disk with serial disk9 for the lower layer" },
 		{ "block:disk0:ext4", "block:disk8", "", NULL,
@@ -1332,7 +1422,7 @@ static void test_init_overlay_block_fails(void)
 		fake_add("/dev/vda", "", 0);
 		fake_add("/dev/vdb", "", 0);
 		fake_fail[0] = cases[i].fail;
-		rc = init_run(&fake_ops, URUNIT_MODE_INIT, 2, argv,
+		rc = init_run(&fake_ops, 2, argv,
 			      cases[i].cmdline, &out_argc, &out);
 		if (rc == 0)
 			HARNESS_FAIL("init case %zu booted", i);
@@ -1423,8 +1513,9 @@ int run_init_tests(void)
 	test_init_overlay_block();
 	test_init_overlay_block_fails();
 	test_vz_full();
-	test_vz_overlay_fallback();
-	test_vz_rootfs_fails();
+	test_vz_overlay_fails();
+	test_vz_failures_end_the_boot();
+	test_vz_config();
 	test_init_cmdline_root();
 	test_init_pnp();
 	test_init_exports_env();

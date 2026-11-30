@@ -24,7 +24,8 @@ int run_mode_tests(void)
 	int start = harness_failures;
 
 	CHECK_EQ_INT(urunit_mode_from("/init", NULL), URUNIT_MODE_INIT);
-	CHECK_EQ_INT(urunit_mode_from("/vz-init", NULL), URUNIT_MODE_VZ_INIT);
+	// vz-init is gone: hull boots /init and names its root.
+	CHECK_EQ_INT(urunit_mode_from("/vz-init", NULL), URUNIT_MODE_SUPERVISE);
 	CHECK_EQ_INT(urunit_mode_from("/run/urunc/urunit-agent", NULL),
 		     URUNIT_MODE_AGENT);
 	CHECK_EQ_INT(urunit_mode_from("/run/urunc/urunit", NULL),
@@ -37,13 +38,12 @@ int run_mode_tests(void)
 	CHECK_EQ_INT(urunit_mode_from("/init", "agent"), URUNIT_MODE_AGENT);
 	CHECK_EQ_INT(urunit_mode_from("/urunit", "init"), URUNIT_MODE_INIT);
 	CHECK_EQ_INT(urunit_mode_from("/urunit", "vz-init"),
-		     URUNIT_MODE_VZ_INIT);
+		     URUNIT_MODE_SUPERVISE);
 	CHECK_EQ_INT(urunit_mode_from("/init", "supervise"),
 		     URUNIT_MODE_SUPERVISE);
 	// An unknown URUNIT_MODE falls back to the program name.
-	CHECK_EQ_INT(urunit_mode_from("/vz-init", "bogus"),
-		     URUNIT_MODE_VZ_INIT);
-	CHECK_EQ_INT(urunit_mode_from("/vz-init", ""), URUNIT_MODE_VZ_INIT);
+	CHECK_EQ_INT(urunit_mode_from("/init", "bogus"), URUNIT_MODE_INIT);
+	CHECK_EQ_INT(urunit_mode_from("/init", ""), URUNIT_MODE_INIT);
 	// The signal role has no name of its own: urunc asks for it through
 	// URUNIT_MODE on the staged /run/urunc/urunit.
 	CHECK_EQ_INT(urunit_mode_from("/run/urunc/urunit", "signal"),

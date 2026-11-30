@@ -26,8 +26,7 @@ int main(int argc, char **argv)
 				getenv("URUNIT_MODE"));
 	switch (mode) {
 	case URUNIT_MODE_INIT:
-	case URUNIT_MODE_VZ_INIT:
-		return init_main(mode, argc, argv);
+		return init_main(argc, argv);
 	case URUNIT_MODE_AGENT:
 		agentlog_init();
 		return agent_main();

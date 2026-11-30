@@ -59,15 +59,14 @@ extern const struct sysops sysops_real;
 // exited first), and -1 when the wait timed out or failed.
 int init_embed_wait_ready(int fd, int timeout_ms);
 
-// Runs the early init sequence of mode through ops. cmdline is the text of
+// Runs the early init sequence through ops. cmdline is the text of
 // /proc/cmdline. When it is NULL, init_run reads the file through
 // ops->read_file. On success it returns 0 and sets *out_argv to a heap
 // allocated, NULL terminated argv for supervise_main: "urunit", then the
 // resolved command and its arguments. On failure it logs the reason and
 // returns non-zero.
-int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
-	     char **argv, const char *cmdline, int *out_argc,
-	     char ***out_argv);
+int init_run(const struct sysops *ops, int argc, char **argv,
+	     const char *cmdline, int *out_argc, char ***out_argv);
 
 // Moves newroot onto / and deletes the old initramfs, like switch_root(8).
 // It refuses to run when / is not a ramfs or tmpfs, or when newroot is not

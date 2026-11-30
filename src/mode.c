@@ -26,8 +26,6 @@ enum urunit_mode urunit_mode_from(const char *argv0, const char *env_mode)
 	if (env_mode != NULL) {
 		if (strcmp(env_mode, "init") == 0)
 			return URUNIT_MODE_INIT;
-		if (strcmp(env_mode, "vz-init") == 0)
-			return URUNIT_MODE_VZ_INIT;
 		if (strcmp(env_mode, "agent") == 0)
 			return URUNIT_MODE_AGENT;
 		if (strcmp(env_mode, "supervise") == 0)
@@ -42,8 +40,6 @@ enum urunit_mode urunit_mode_from(const char *argv0, const char *env_mode)
 	name = name != NULL ? name + 1 : argv0;
 	if (strcmp(name, "init") == 0)
 		return URUNIT_MODE_INIT;
-	if (strcmp(name, "vz-init") == 0)
-		return URUNIT_MODE_VZ_INIT;
 	if (strcmp(name, "urunit-agent") == 0)
 		return URUNIT_MODE_AGENT;
 	return URUNIT_MODE_SUPERVISE;

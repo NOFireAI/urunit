@@ -27,13 +27,12 @@ The key features of `urunit` are:
 ### Roles
 
 `urunit` picks its role from the name it runs under (`argv[0]`), or from
-`URUNIT_MODE` (`init`, `vz-init`, `agent`, `supervise` or `signal`) when that is set:
+`URUNIT_MODE` (`init`, `agent`, `supervise` or `signal`) when that is set:
 
 | Name | Role |
 |------|------|
 | `urunit` | the supervisor of the application (PID 1) |
-| `init` | the early init of a container boot: it mounts the container root from the kernel command line (`root=`, `rootfstype=`), switches to it and becomes the supervisor |
-| `vz-init` | the same for hull on macOS: the root is the virtiofs tag `rootfs`, and the `/urunc-*` files of the initrd configure it |
+| `init` | the early init of a container boot: it mounts the container root, switches to it and becomes the supervisor |
 | `urunit-agent` | the exec agent alone |
 | `URUNIT_MODE=signal` | sends the signal number in `argv[1]` to PID 1. urunc runs `/run/urunc/urunit` this way through the exec agent to stop a guest |
 
@@ -41,13 +40,25 @@ The supervisor forwards SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1 and SIGUSR2
 to the application. As PID 1 it would otherwise drop them. When the
 application exits, the supervisor syncs and reboots or powers off the guest.
 
-In both early-init roles `/urunc-rootfs-lower` replaces the default root: the
-root is an overlay on the read-only disk it names (`block:<serial>:<fstype>`),
-with the upper `/urunc-rootfs-upper` names. Disks are found by their
-virtio-blk serial, and every failure ends the boot.
+In the early init a failed step that the workload depends on ends the boot;
+the clock, the host name, the embedded program, the network files and cgroup2
+are logged and skipped. The root is the first of:
 
-A container boot initrd needs only `/urunit`, with `/init` and `/vz-init` as
-symlinks to it. On FreeBSD `urunit` is always the supervisor.
+- `/urunc-rootfs-lower` in the initrd: the read-only disk it names
+  (`block:<serial>:<fstype>`). Disks are found by their virtio-blk serial.
+- `root=`, `rootfstype=` and `rootflags=` on the kernel command line. hull on
+  macOS names the virtiofs tag `rootfs` this way.
+- hull's block rootfs `/dev/vda`, when hull's `/urunc-cmd` or `/urunc-env` is
+  in the initrd.
+
+The root is mounted under an overlay with `/urunc-rootfs-lower`,
+`/urunc-overlay` or `/urunc-rootfs-upper`, and directly otherwise.
+`/urunc-rootfs-upper` names the upper layer (`block[:<serial>]` or
+`virtiofs`); without it the upper is a tmpfs. A `/urunit.conf` in the initrd
+is staged, and the supervisor reads it through `URUNIT_CONFIG`.
+
+A container boot initrd needs only `/urunit`, with `/init` as a symlink to
+it. On FreeBSD `urunit` is always the supervisor.
 
 ### Embedded program
 

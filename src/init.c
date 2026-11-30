@@ -15,59 +15,61 @@
 // Early userspace of a generic container boot.
 //
 // urunc boots an unmodified OCI image with a host kernel and an initrd that
-// holds this binary. The kernel runs it as PID 1, as /init or as /vz-init.
-// It mounts the container root at /newroot, prepares it and switches to it.
-// Then it becomes the supervisor of the application in the same process.
+// holds this binary. The kernel runs it as PID 1, as /init. It mounts the
+// container root at /newroot, prepares it and switches to it. Then it
+// becomes the supervisor of the application in the same process.
 //
-// The two modes differ in where the root comes from and in how they treat
-// errors:
+// A failed step that the workload depends on ends the boot: PID 1 exits and
+// the kernel panics. urunc passes panic=-1, so the guest resets and the
+// monitor exits. On Vz, which boots a reset guest again, it passes panic=0
+// and the guest stops. The container fails instead of hanging. The clock,
+// the host name, the embedded program, the network files and cgroup2 are
+// logged and skipped when they fail.
 //
-// - init: Linux hosts, and hull with a block root image. The root comes from root=,
-//   rootfstype= and rootflags= on the kernel command line. Every failure
-//   ends the boot. PID 1 exits and the kernel panics. With panic=-1 the
-//   guest reboots and the monitor exits, so the container fails instead of
-//   hanging.
-// - vz-init: hull with Virtualization.framework. The root is the virtiofs
-//   tag "rootfs". Failures are logged and the boot goes on. A root that
-//   cannot be mounted, an empty command and a failed switch_root still end
-//   it.
+// The root is the first of:
 //
-// In both modes /urunc-rootfs-lower replaces that default: the root is an
-// overlay on the read-only disk it names, with the upper /urunc-rootfs-upper
-// names. init then refuses a root= on the kernel command line too.
+// - /urunc-rootfs-lower: the read-only disk it names, found by serial. A
+//   root on the kernel command line next to it is refused.
+// - root=, rootfstype= and rootflags= on the kernel command line. hull
+//   names the virtiofs tag rootfs this way.
+// - hull's block rootfs /dev/vda (ext4), when hull's files are present.
 //
-// Linux hosts append only /urunit.conf to the initrd. hull has no bind
-// mounts to prepare the root with, so it appends the /urunc-* files too.
-// A step named after a file runs only when that file is present.
+// The root is mounted under an overlay with /urunc-rootfs-lower,
+// /urunc-overlay or /urunc-rootfs-upper, and directly otherwise.
+// /urunc-rootfs-upper names the upper layer: a disk, the virtiofs tag
+// rootfs-upper, or a tmpfs without the marker.
 //
-//   step               init                      vz-init
-//   /proc /sys /dev    mount                     mount
-//   /urunc-epoch       set the clock             set the clock
-//   /urunc-hostname    set the host name         set the host name
-//   /urunc-rosetta     register Rosetta          register Rosetta
-//   root               root= of the cmdline, or  virtiofs tag rootfs
-//                      /dev/vda (ext4) when hull
-//                      named none
-//   tmpfs overlay      with /urunc-overlay       without /urunc-rootfs-direct,
-//                                                direct mount when it fails
-//   layered root       the disk /urunc-rootfs-lower names (by serial,
-//                      read-only) under an overlay; the upper is the one
-//                      /urunc-rootfs-upper names (disk or virtiofs) or a
-//                      tmpfs. Every failure is final in both modes.
-//   /run/urunc         copy of this binary and an urunit-agent symlink
-//   /urunit.conf       copy, URUNIT_CONFIG       ignored
-//   /urunc-mounts      virtiofs mounts           virtiofs mounts
-//   network files      /urunc-resolv.conf,       the same, or the resolver
-//                      /urunc-hosts and          lines of /proc/net/pnp
-//                      /urunc-hostname
+// hull's files are /urunc-cmd and /urunc-env. hull writes them on every
+// container boot, and a Linux host writes neither. A Linux host appends
+// /urunit.conf to the initrd, and the /urunc-rootfs-* markers and
+// /urunc-mounts for an overlay-block root. hull has no bind mounts to
+// prepare the root with, so it appends the other /urunc-* files too. A step
+// named after a file runs only when that file is present.
+//
+//   /proc /sys /dev    mount
+//   /urunc-epoch       set the clock
+//   /urunc-hostname    set the host name
+//   /urunc-rosetta     register Rosetta
+//   root               see above
+//   /urunc-env         exported
+//   /newroot/tmp       a tmpfs 1777 with /urunit.conf, chmod 1777 without
+//   network files      /urunc-resolv.conf, /urunc-hosts and /urunc-hostname
+//                      into /newroot/etc. With hull's files and no
+//                      /urunc-resolv.conf, the resolver lines of
+//                      /proc/net/pnp.
 //   default /etc/hosts when the image and hull provide none
-//   /urunc-env         exported                  exported
-//   /newroot/tmp       tmpfs 1777 with urunit.conf  chmod 1777
+//   /urunc-mounts      virtiofs mounts
+//   /run/urunc         copy of this binary, an urunit-agent symlink and a
+//                      copy of /urunit.conf, which URUNIT_CONFIG names
 //   /dev /proc /sys    moved into /newroot, with devpts and /dev/shm
 //   cgroup2            /newroot/sys/fs/cgroup, logged when it fails
-//   URUNIT_POWEROFF    set with hull's /urunc-* files, unless already set
+//   URUNIT_POWEROFF    set with hull's files, unless already set
 //   command            /urunc-cmd or argv, bare names looked up in /newroot
-//   switch_root        /newroot                  /newroot
+//   switch_root        /newroot
+//
+// /tmp and the network files come before the exports, so an export over
+// /tmp or /etc receives neither the chmod nor the files. The binary is
+// staged after the exports, so an export over /run cannot hide it.
 
 #define _GNU_SOURCE
 
@@ -110,7 +112,8 @@ static const char *const init_path_dirs[] = {
 struct init_ctx {
 	const struct sysops *ops;
 	const char *prefix;
-	int strict;
+	// Whether hull's files, /urunc-cmd or /urunc-env, are in the initrd.
+	int hull;
 };
 
 static void init_log(const struct init_ctx *c, const char *fmt, ...)
@@ -127,14 +130,14 @@ static void init_log(const struct init_ctx *c, const char *fmt, ...)
 	c->ops->log("%s%s\n", c->prefix, msg);
 }
 
-// Logs msg with errno when rc reports a failure. Returns non-zero when the
-// failure ends the boot, which is every failure in init mode.
+// Logs msg with errno when rc reports a failure. Returns non-zero when it
+// does, and the caller ends the boot.
 static int init_failed(const struct init_ctx *c, int rc, const char *msg)
 {
 	if (rc == 0)
 		return 0;
 	init_log(c, "%s: %s", msg, strerror(errno));
-	return c->strict;
+	return 1;
 }
 
 static char *init_strndup(const char *s, size_t n)
@@ -657,7 +660,7 @@ static void init_set_clock(const struct init_ctx *c)
 		init_log(c, "ignoring a malformed /urunc-epoch");
 		return;
 	}
-	// A clock that cannot be set does not stop the boot in either mode.
+	// A clock that cannot be set does not stop the boot.
 	if (c->ops->set_clock(epoch) != 0)
 		init_log(c, "could not set the clock: %s", strerror(errno));
 }
@@ -708,9 +711,6 @@ static int init_rosetta(const struct init_ctx *c)
 	return 0;
 }
 
-// Mounts the root at /newroot, under a tmpfs overlay when overlay is set.
-// In vz-init mode an overlay that cannot be mounted falls back to the
-// direct mount.
 // The upper layer of the overlay: what to mount on /run/urunc-overlay.
 struct init_upper {
 	const char *src;
@@ -721,12 +721,12 @@ struct init_upper {
 static const struct init_upper init_upper_tmpfs = { "tmpfs", "tmpfs",
 						    "tmpfs" };
 
-// Mounts the root at /newroot, under an overlay when overlay is set. With
-// final set, as for a block lower or a persistent upper, every failure ends
-// the boot: there is no virtiofs root to fall back to.
+// Mounts the root at /newroot, under an overlay with the upper layer upper
+// when overlay is set. A direct mount after a failed overlay would let the
+// guest write into the root itself, so a failed overlay ends the boot too.
 static int init_mount_root(const struct init_ctx *c, const char *root,
 			   const char *fstype, const char *opts, int overlay,
-			   const struct init_upper *upper, int final)
+			   const struct init_upper *upper)
 {
 	const struct sysops *ops = c->ops;
 	const char *lower = overlay ? INIT_LOWERROOT : INIT_NEWROOT;
@@ -751,40 +751,22 @@ static int init_mount_root(const struct init_ctx *c, const char *root,
 
 	ops->mkdir_p(INIT_NEWROOT, 0755);
 	ops->mkdir_p(INIT_OVERLAY_DIR, 0755);
+	free(data);
 	rc = ops->mount(upper->src, INIT_OVERLAY_DIR, upper->type, 0, NULL);
-	if (rc != 0 && final) {
+	if (rc != 0) {
 		snprintf(msg, sizeof(msg), "could not mount the %s upper layer",
 			 upper->what);
 		init_failed(c, rc, msg);
-		free(data);
 		return 1;
 	}
-	if (rc == 0) {
-		ops->mkdir_p(INIT_OVERLAY_DIR "/upper", 0755);
-		ops->mkdir_p(INIT_OVERLAY_DIR "/work", 0755);
-		rc = ops->mount("overlay", INIT_NEWROOT, "overlay", 0,
-				"lowerdir=" INIT_LOWERROOT
-				",upperdir=" INIT_OVERLAY_DIR "/upper"
-				",workdir=" INIT_OVERLAY_DIR "/work");
-	}
-	if (rc == 0) {
-		free(data);
-		return 0;
-	}
-	if (c->strict || final) {
-		snprintf(msg, sizeof(msg), "could not mount the overlay over %s",
-			 root);
-		init_failed(c, rc, msg);
-		free(data);
-		return 1;
-	}
-
-	init_log(c, "overlay unavailable; using the %s root directly", fstype);
-	ops->umount(INIT_LOWERROOT);
-	rc = ops->mount(root, INIT_NEWROOT, fstype, flags, data);
-	free(data);
+	ops->mkdir_p(INIT_OVERLAY_DIR "/upper", 0755);
+	ops->mkdir_p(INIT_OVERLAY_DIR "/work", 0755);
+	rc = ops->mount("overlay", INIT_NEWROOT, "overlay", 0,
+			"lowerdir=" INIT_LOWERROOT
+			",upperdir=" INIT_OVERLAY_DIR "/upper"
+			",workdir=" INIT_OVERLAY_DIR "/work");
 	if (rc != 0) {
-		snprintf(msg, sizeof(msg), "could not mount %s root %s", fstype,
+		snprintf(msg, sizeof(msg), "could not mount the overlay over %s",
 			 root);
 		init_failed(c, rc, msg);
 		return 1;
@@ -816,32 +798,41 @@ static int init_stage(const struct init_ctx *c)
 			"could not link urunit-agent to urunit"))
 		return 1;
 
-	if (c->strict) {
-		if (!init_exists(c, "/urunit.conf")) {
+	if (!init_exists(c, "/urunit.conf")) {
+		// hull carries the environment in /urunc-env instead.
+		if (!c->hull)
 			init_log(c, "no urunit.conf in the initrd; urunit runs "
 				    "the command as root with no environment");
-			return 0;
-		}
-		if (init_failed(c, ops->copy_file("/urunit.conf", conf, 0600),
-				"could not copy urunit.conf into the new root"))
-			return 1;
-		if (init_failed(c, ops->setenv("URUNIT_CONFIG",
-					       URUNIT_STAGED_CONF),
-				"could not set URUNIT_CONFIG"))
-			return 1;
-		// The urunit this replaces mounted a tmpfs on /tmp whenever it
-		// had a URUNIT_CONFIG. Keep that: an image without a /tmp, or
-		// with a non-sticky one, still gets a writable one in RAM.
-		if (init_failed(c, ops->mkdir_p(INIT_NEWROOT "/tmp", 0755),
-				"could not create " INIT_NEWROOT "/tmp"))
-			return 1;
-		if (init_failed(c, ops->mount("tmpfs", INIT_NEWROOT "/tmp",
-					      "tmpfs", MS_NOSUID | MS_NODEV,
-					      "mode=1777"),
-				"could not mount a tmpfs on " INIT_NEWROOT
-				"/tmp"))
-			return 1;
+		return 0;
 	}
+	if (init_failed(c, ops->copy_file("/urunit.conf", conf, 0600),
+			"could not copy urunit.conf into the new root"))
+		return 1;
+	return init_failed(c, ops->setenv("URUNIT_CONFIG", URUNIT_STAGED_CONF),
+			   "could not set URUNIT_CONFIG");
+}
+
+// Prepares /newroot/tmp. With urunit.conf it is a tmpfs, as the urunit
+// before the early init mounted whenever it had a URUNIT_CONFIG. Otherwise
+// the image's /tmp gets mode 1777: an OCI image unpacked on macOS often has
+// a 0755 /tmp, and the container runtime contract is a writable 01777 one.
+// A chmod that fails is logged.
+static int init_tmp(const struct init_ctx *c)
+{
+	const struct sysops *ops = c->ops;
+
+	if (init_failed(c, ops->mkdir_p(INIT_NEWROOT "/tmp", 0755),
+			"could not create " INIT_NEWROOT "/tmp"))
+		return 1;
+	if (init_exists(c, "/urunit.conf"))
+		return init_failed(c, ops->mount("tmpfs", INIT_NEWROOT "/tmp",
+						 "tmpfs", MS_NOSUID | MS_NODEV,
+						 "mode=1777"),
+				   "could not mount a tmpfs on " INIT_NEWROOT
+				   "/tmp");
+	if (ops->chmod(INIT_NEWROOT "/tmp", 01777) != 0)
+		init_log(c, "could not set the mode of " INIT_NEWROOT "/tmp: %s",
+			 strerror(errno));
 	return 0;
 }
 
@@ -886,8 +877,10 @@ static int init_extra_mounts(const struct init_ctx *c)
 	return rc;
 }
 
-// Installs the network files that Linux hosts bind-mount into the root. A
-// failure here never stops the boot.
+// Installs the network files that Linux hosts bind-mount into the root. With
+// hull's files and no /urunc-resolv.conf, the resolver comes from
+// /proc/net/pnp. A Linux host's root keeps its own. A failure here never
+// stops the boot.
 static void init_network_files(const struct init_ctx *c)
 {
 	static const struct {
@@ -908,7 +901,7 @@ static void init_network_files(const struct init_ctx *c)
 		present[i] = init_nonempty(c, files[i].src);
 		any |= present[i];
 	}
-	if (c->strict && !any)
+	if (!any && !c->hull)
 		return;
 
 	ops->mkdir_p(INIT_NEWROOT "/etc", 0755);
@@ -921,7 +914,7 @@ static void init_network_files(const struct init_ctx *c)
 		}
 		// DHCP leaves the resolver in /proc/net/pnp. procfs reports
 		// size 0 for that file, so its contents decide.
-		if (i == 0 && !c->strict) {
+		if (i == 0 && c->hull) {
 			size_t len;
 			char *pnp = init_slurp(c, "/proc/net/pnp", &len);
 			char *resolv = pnp != NULL ? init_pnp_resolv(pnp, len)
@@ -943,7 +936,7 @@ static void init_network_files(const struct init_ctx *c)
 }
 
 // Writes an /etc/hosts with the loopback names when the image has none and
-// hull sent none, as hull's vz-init does. Without it nothing in the guest
+// hull sent none, as hull's vz-init script did. Without it nothing in the guest
 // resolves localhost.
 static void init_default_hosts(const struct init_ctx *c)
 {
@@ -1019,7 +1012,7 @@ static int init_move_mounts(const struct init_ctx *c)
 			return 1;
 	}
 	// Workloads expect the unified cgroup hierarchy, as hull's vz-init
-	// mounts it. A kernel without cgroup2 boots on without it.
+	// script mounted it. A kernel without cgroup2 boots on without it.
 	ops->mkdir_p(INIT_NEWROOT "/sys/fs/cgroup", 0755);
 	if (ops->mount("cgroup2", INIT_NEWROOT "/sys/fs/cgroup", "cgroup2",
 		       MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0)
@@ -1048,7 +1041,7 @@ static int init_wait_dev(const struct init_ctx *c, const char *path)
 // script init mounting /dev/vda, an ext4 image hull builds.
 static int init_hull_block(const struct init_ctx *c)
 {
-	if (!init_exists(c, "/urunc-cmd") && !init_exists(c, "/urunc-env"))
+	if (!c->hull)
 		return 0;
 	if (!init_wait_dev(c, "/dev/vda"))
 		return 0;
@@ -1125,62 +1118,55 @@ static char **init_command(const struct init_ctx *c, int argc, char **argv,
 	return out;
 }
 
-// Sets the layers of a root the /urunc-rootfs-* markers describe. The lower
-// is the disk /urunc-rootfs-lower names, mounted read-only, or the virtiofs
-// tag rootfs without it (vz-init only). With an overlay, /urunc-rootfs-upper
-// names the upper: a disk, the virtiofs tag rootfs-upper, or a tmpfs without
-// it. A named disk that is missing ends the boot, and so does any marker that
-// does not parse.
-static int init_layers(const struct init_ctx *c, int overlay, char **root,
-			  char **fstype, char **flags,
-			  struct init_upper *upper, char **upper_dev,
-			  int *final)
+// Sets the root from /urunc-rootfs-lower: the disk it names, found by
+// serial and mounted read-only. A missing disk or a marker that does not
+// parse ends the boot.
+static int init_lower(const struct init_ctx *c, char **root, char **fstype,
+		      char **flags)
 {
 	char *lower = init_slurp(c, "/urunc-rootfs-lower", NULL);
-	char *line = NULL;
+	char *serial = NULL;
+	int rc = 1;
+
+	if (lower == NULL)
+		return 1;
+	if (init_parse_lower(lower, &serial, fstype) != 0) {
+		init_log(c, "cannot parse /urunc-rootfs-lower: '%.*s'",
+			 (int)init_trimmed_len(lower), lower);
+		goto out;
+	}
+	*root = init_dev_by_serial(c->ops, serial, 20);
+	if (*root == NULL) {
+		init_log(c, "no virtio-blk disk with serial %s for the lower "
+			    "layer", serial);
+		goto out;
+	}
+	*flags = strdup("ro");
+	if (*flags == NULL) {
+		init_log(c, "out of memory");
+		goto out;
+	}
+	rc = 0;
+out:
+	free(lower);
+	free(serial);
+	return rc;
+}
+
+// Sets the upper layer of the overlay from /urunc-rootfs-upper: a disk, the
+// virtiofs tag rootfs-upper, or a tmpfs without the marker. A missing disk,
+// a disk that is also the root, or a marker that does not parse ends the
+// boot.
+static int init_upper(const struct init_ctx *c, const char *root,
+		      struct init_upper *upper, char **upper_dev)
+{
+	char *line = init_slurp(c, "/urunc-rootfs-upper", NULL);
 	char *serial = NULL;
 	enum init_upper_kind kind;
 	int rc = 1;
 
-	if (lower == NULL) {
-		*root = strdup("rootfs");
-		*fstype = strdup("virtiofs");
-		if (*root == NULL || *fstype == NULL) {
-			init_log(c, "out of memory");
-			goto out;
-		}
-	} else {
-		if (!overlay) {
-			init_log(c, "/urunc-rootfs-direct and "
-				    "/urunc-rootfs-lower are both present");
-			goto out;
-		}
-		if (init_parse_lower(lower, &serial, fstype) != 0) {
-			init_log(c, "cannot parse /urunc-rootfs-lower: '%.*s'",
-				 (int)init_trimmed_len(lower), lower);
-			goto out;
-		}
-		*root = init_dev_by_serial(c->ops, serial, 20);
-		if (*root == NULL) {
-			init_log(c, "no virtio-blk disk with serial %s for the "
-				    "lower layer", serial);
-			goto out;
-		}
-		*flags = strdup("ro");
-		*final = 1;
-		free(serial);
-		serial = NULL;
-	}
-	if (!overlay) {
-		rc = 0;
-		goto out;
-	}
-
-	line = init_slurp(c, "/urunc-rootfs-upper", NULL);
-	if (line == NULL) {
-		rc = 0;
-		goto out;
-	}
+	if (line == NULL)
+		return 0;
 	if (init_parse_upper(line, &kind, &serial) != 0) {
 		init_log(c, "cannot parse /urunc-rootfs-upper: '%.*s'",
 			 (int)init_trimmed_len(line), line);
@@ -1193,7 +1179,6 @@ static int init_layers(const struct init_ctx *c, int overlay, char **root,
 		upper->src = "rootfs-upper";
 		upper->type = "virtiofs";
 		upper->what = "virtiofs";
-		*final = 1;
 		break;
 	case INIT_UPPER_BLOCK:
 		*upper_dev = serial != NULL
@@ -1204,7 +1189,7 @@ static int init_layers(const struct init_ctx *c, int overlay, char **root,
 				    "upper layer", serial);
 			goto out;
 		}
-		if (lower != NULL && strcmp(*upper_dev, *root) == 0) {
+		if (strcmp(*upper_dev, root) == 0) {
 			init_log(c, "the upper layer %s is also the lower layer",
 				 *upper_dev);
 			goto out;
@@ -1212,12 +1197,10 @@ static int init_layers(const struct init_ctx *c, int overlay, char **root,
 		upper->src = *upper_dev;
 		upper->type = "ext4";
 		upper->what = "block";
-		*final = 1;
 		break;
 	}
 	rc = 0;
 out:
-	free(lower);
 	free(line);
 	free(serial);
 	return rc;
@@ -1391,9 +1374,8 @@ static void init_start_embedded(const struct init_ctx *c)
 	close(ready[0]);
 }
 
-int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
-	     char **argv, const char *cmdline, int *out_argc,
-	     char ***out_argv)
+int init_run(const struct sysops *ops, int argc, char **argv,
+	     const char *cmdline, int *out_argc, char ***out_argv)
 {
 	struct init_ctx c;
 	char *cmdline_buf = NULL;
@@ -1403,14 +1385,16 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 	char *upper_dev = NULL;
 	struct init_upper upper = init_upper_tmpfs;
 	char **out;
+	char *env;
+	size_t len;
 	int overlay;
-	int layered;
-	int final = 0;
+	int named;
+	int lower;
 	int rc = 1;
 
 	c.ops = ops;
-	c.strict = mode == URUNIT_MODE_INIT;
-	c.prefix = c.strict ? "container-init: " : "vz-init: ";
+	c.prefix = "init: ";
+	c.hull = init_exists(&c, "/urunc-cmd") || init_exists(&c, "/urunc-env");
 
 	if (init_failed(&c, ops->mount("proc", "/proc", "proc",
 				       MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL),
@@ -1434,34 +1418,28 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 	if (init_rosetta(&c))
 		return 1;
 
-	// The markers decide the root in both modes. Without them, init takes
-	// it from the kernel command line and vz-init from the virtiofs tag
-	// rootfs.
-	layered = !c.strict || init_exists(&c, "/urunc-rootfs-lower");
-	if (c.strict) {
-		if (cmdline == NULL) {
-			cmdline_buf = ops->read_file("/proc/cmdline", NULL);
-			cmdline = cmdline_buf;
-		}
-		if (init_parse_cmdline_root(cmdline, &root, &fstype, &flags)) {
-			init_log(&c, "out of memory");
-			goto out;
-		}
+	// The root comes from the lower marker, then the kernel command line,
+	// then hull's block rootfs. See the top of the file.
+	if (cmdline == NULL) {
+		cmdline_buf = ops->read_file("/proc/cmdline", NULL);
+		cmdline = cmdline_buf;
 	}
-	if (c.strict && layered &&
-	    (root != NULL || fstype != NULL || flags != NULL)) {
+	if (init_parse_cmdline_root(cmdline, &root, &fstype, &flags)) {
+		init_log(&c, "out of memory");
+		goto out;
+	}
+	named = root != NULL || fstype != NULL || flags != NULL;
+	lower = init_exists(&c, "/urunc-rootfs-lower");
+	if (lower && named) {
 		init_log(&c, "/urunc-rootfs-lower and a root on the kernel "
 			     "command line are both present");
 		goto out;
 	}
-	if (!layered) {
-		if (init_exists(&c, "/urunc-rootfs-upper")) {
-			init_log(&c, "/urunc-rootfs-upper without "
-				     "/urunc-rootfs-lower");
+	if (lower) {
+		if (init_lower(&c, &root, &fstype, &flags))
 			goto out;
-		}
-		if (root == NULL && fstype == NULL && flags == NULL &&
-		    init_hull_block(&c)) {
+	} else {
+		if (!named && init_hull_block(&c)) {
 			root = strdup("/dev/vda");
 			fstype = strdup("ext4");
 			if (root == NULL || fstype == NULL) {
@@ -1475,60 +1453,31 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 				     "command line");
 			goto out;
 		}
-		overlay = init_exists(&c, "/urunc-overlay");
 		if (strncmp(root, "/dev/", 5) == 0 && !init_wait_dev(&c, root))
 			init_log(&c, "%s did not appear", root);
-	} else {
-		overlay = !init_exists(&c, "/urunc-rootfs-direct");
-		if (init_layers(&c, overlay, &root, &fstype, &flags, &upper,
-				&upper_dev, &final))
-			goto out;
 	}
-
-	if (init_mount_root(&c, root, fstype, flags, overlay, &upper, final))
+	overlay = lower || init_exists(&c, "/urunc-overlay") ||
+		  init_exists(&c, "/urunc-rootfs-upper");
+	if (overlay && init_upper(&c, root, &upper, &upper_dev))
 		goto out;
-	// The two scripts differ in order and the order matters when an
-	// export covers /tmp, /etc or /run. container-init stages the binary,
-	// mounts the exports, then writes the network files. vz-init fixes
-	// /tmp and writes the network files into the rootfs first, then mounts
-	// the exports and stages the binary last, so the exports neither
-	// receive the chmod and the files nor hide the staged binary.
-	if (c.strict) {
-		size_t len;
-		char *env = init_slurp(&c, "/urunc-env", &len);
 
-		// Only hull appends /urunc-env; a Linux host carries the
-		// environment in urunit.conf.
-		if (env != NULL && init_env_export(ops, env) != 0)
-			init_log(&c, "could not export every line of "
-				     "/urunc-env");
-		free(env);
-		if (init_stage(&c))
-			goto out;
-		if (init_extra_mounts(&c))
-			goto out;
-		init_network_files(&c);
-		init_default_hosts(&c);
-	} else {
-		size_t len;
-		char *env = init_slurp(&c, "/urunc-env", &len);
+	if (init_mount_root(&c, root, fstype, flags, overlay, &upper))
+		goto out;
 
-		if (env != NULL && init_env_export(ops, env) != 0)
-			init_log(&c, "could not export every line of "
-				     "/urunc-env");
-		free(env);
-		// An OCI image unpacked on macOS often has a 0755 /tmp. The
-		// container runtime contract is a writable 01777 /tmp.
-		ops->mkdir_p(INIT_NEWROOT "/tmp", 0755);
-		ops->chmod(INIT_NEWROOT "/tmp", 01777);
-		init_network_files(&c);
-		init_default_hosts(&c);
-		if (init_extra_mounts(&c))
-			goto out;
-		if (init_stage(&c))
-			goto out;
-	}
-
+	// Only hull appends /urunc-env; a Linux host carries the environment
+	// in urunit.conf.
+	env = init_slurp(&c, "/urunc-env", &len);
+	if (env != NULL && init_env_export(ops, env) != 0)
+		init_log(&c, "could not export every line of /urunc-env");
+	free(env);
+	if (init_tmp(&c))
+		goto out;
+	init_network_files(&c);
+	init_default_hosts(&c);
+	if (init_extra_mounts(&c))
+		goto out;
+	if (init_stage(&c))
+		goto out;
 	if (init_move_mounts(&c))
 		goto out;
 
@@ -1536,15 +1485,14 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 	// A reset reboots a Virtualization.framework VM, so the command would
 	// run again and again; hvi exits on either. A Linux host sets
 	// URUNIT_POWEROFF itself where it needs it.
-	if (getenv("URUNIT_POWEROFF") == NULL &&
-	    (init_exists(&c, "/urunc-cmd") || init_exists(&c, "/urunc-env")))
+	if (getenv("URUNIT_POWEROFF") == NULL && c.hull)
 		ops->setenv("URUNIT_POWEROFF", "1");
 
 	out = init_command(&c, argc, argv, out_argc);
 	if (out == NULL)
 		goto out;
 	if (ops->switch_root(INIT_NEWROOT) != 0) {
-		// There is no root to go on with in either mode.
+		// There is no root to go on with.
 		init_log(&c, "could not switch to " INIT_NEWROOT ": %s",
 			 strerror(errno));
 		init_free_lines(out);
@@ -1561,13 +1509,12 @@ out:
 	return rc;
 }
 
-int init_main(enum urunit_mode mode, int argc, char **argv)
+int init_main(int argc, char **argv)
 {
 	int app_argc = 0;
 	char **app_argv = NULL;
 
-	if (init_run(&sysops_real, mode, argc, argv, NULL, &app_argc,
-		     &app_argv) != 0)
+	if (init_run(&sysops_real, argc, argv, NULL, &app_argc, &app_argv) != 0)
 		return 1;
 	return supervise_main(app_argc, app_argv);
 }
