@@ -49,6 +49,25 @@ virtio-blk serial, and every failure ends the boot.
 A container boot initrd needs only `/urunit`, with `/init` and `/vz-init` as
 symlinks to it. On FreeBSD `urunit` is always the supervisor.
 
+### Embedded program
+
+`make static EMBED=<path>` builds a static program for the target architecture
+into `urunit`. The early init starts it before the root is mounted, from a
+`memfd`, so the initrd stays one file and the root mount and the workload run
+after it: a tracing or monitoring helper that has to be in place first. It is a
+child of PID 1, reaped like every other, with its output on `/dev/kmsg`, and
+tracefs is mounted at `/sys/kernel/tracing` before it starts.
+
+The build fixes when and how it runs:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `EMBED_NAME` | `embedded` | its `argv[0]` |
+| `EMBED_WHEN` | empty: always | a path that must exist for it to start, such as a device the kernel offers only when the feature is there |
+| `EMBED_READY` | empty: no wait | a flag that takes a file descriptor, such as `--ready-fd`; the program gets the write end of a pipe through it, and the init waits up to three seconds for one byte, so the workload starts after the program is ready. A program that exits first or stalls is logged and the boot goes on. |
+
+A build without `EMBED` starts nothing.
+
 ## Building
 
 Building `urunit` is as simple as running `make`, but make sure that `make` and

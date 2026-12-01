@@ -48,6 +48,26 @@ URUNIT_SRC := ${SOURCE_DIR}/urunit.c ${SOURCE_DIR}/main.c ${SOURCE_DIR}/mode.c \
 # Header files
 URUNIT_HDR := $(wildcard ${SOURCE_DIR}/*.h)
 
+#? EMBED a static program (for the target architecture) to build into urunit.
+#  The early init starts it before the root is mounted, from memory, so the
+#  initrd stays one file. See "Embedded program" in README.md.
+EMBED ?=
+#? EMBED_NAME the embedded program's argv[0] (default: embedded)
+EMBED_NAME ?= embedded
+#? EMBED_WHEN a path that must exist for the embedded program to start (default: always)
+EMBED_WHEN ?=
+#? EMBED_READY a flag that takes a readiness fd, e.g. --ready-fd (default: no wait)
+EMBED_READY ?=
+ifneq ($(EMBED),)
+    EMBED_BLOB := $(BUILD_DIR)/embed_blob.o
+    URUNIT_OBJ := $(EMBED_BLOB)
+    CFLAGS     += -DURUNIT_EMBED_NAME='"$(EMBED_NAME)"' \
+                  -DURUNIT_EMBED_WHEN='"$(EMBED_WHEN)"' \
+                  -DURUNIT_EMBED_READY='"$(EMBED_READY)"'
+else
+    URUNIT_OBJ :=
+endif
+
 # Unit tests: every source except urunit.c, plus src/tests. Linux only.
 TEST_SRC        := $(wildcard ${SOURCE_DIR}/tests/*.c)
 TEST_HDR        := $(wildcard ${SOURCE_DIR}/tests/*.h)
@@ -140,17 +160,28 @@ ifneq ($(TARGET_OS),Linux)
 endif
 	$(CC) $(CFLAGS) -I${SOURCE_DIR} $(filter-out ${SOURCE_DIR}/urunit.c,$(URUNIT_SRC)) $(TEST_SRC) -o $@
 
-$(URUNIT_BIN_DYNAMIC): $(URUNIT_SRC) $(URUNIT_HDR) | prepare
-	$(CC) $(CFLAGS) $(URUNIT_SRC) $(LDFLAGS) -o $@
+# The embedded program: the file's bytes in .rodata, between two symbols
+# init.c declares weak, so a build without EMBED leaves them null and nothing
+# starts. .incbin keeps the bytes as they are; --noexecstack says what the
+# assembler cannot know about them.
+ifneq ($(EMBED),)
+$(EMBED_BLOB): $(EMBED) | prepare
+	printf '\t.section .rodata\n\t.balign 16\n\t.globl urunit_embed_blob\nurunit_embed_blob:\n\t.incbin "%s"\n\t.globl urunit_embed_blob_end\nurunit_embed_blob_end:\n' \
+		"$(EMBED)" > $(BUILD_DIR)/embed_blob.S
+	$(CC) -c -Wa,--noexecstack $(BUILD_DIR)/embed_blob.S -o $@
+endif
 
-$(URUNIT_BIN_DYNAMIC_DEBUG): $(URUNIT_SRC) $(URUNIT_HDR) | prepare
-	$(CC) $(CFLAGS) -DDEBUG $(URUNIT_SRC) $(LDFLAGS) -o $@
+$(URUNIT_BIN_DYNAMIC): $(URUNIT_SRC) $(URUNIT_HDR) $(URUNIT_OBJ) | prepare
+	$(CC) $(CFLAGS) $(URUNIT_SRC) $(URUNIT_OBJ) $(LDFLAGS) -o $@
 
-$(URUNIT_BIN_STATIC): $(URUNIT_SRC) $(URUNIT_HDR) | prepare
-	$(CC) $(CFLAGS) $(URUNIT_SRC) $(LDFLAGS) $(STATIC_LDFLAGS) -o $@
+$(URUNIT_BIN_DYNAMIC_DEBUG): $(URUNIT_SRC) $(URUNIT_HDR) $(URUNIT_OBJ) | prepare
+	$(CC) $(CFLAGS) -DDEBUG $(URUNIT_SRC) $(URUNIT_OBJ) $(LDFLAGS) -o $@
 
-$(URUNIT_BIN_STATIC_DEBUG): $(URUNIT_SRC) $(URUNIT_HDR) | prepare
-	$(CC) $(CFLAGS) -DDEBUG $(URUNIT_SRC) $(LDFLAGS) $(STATIC_LDFLAGS) -o $@
+$(URUNIT_BIN_STATIC): $(URUNIT_SRC) $(URUNIT_HDR) $(URUNIT_OBJ) | prepare
+	$(CC) $(CFLAGS) $(URUNIT_SRC) $(URUNIT_OBJ) $(LDFLAGS) $(STATIC_LDFLAGS) -o $@
+
+$(URUNIT_BIN_STATIC_DEBUG): $(URUNIT_SRC) $(URUNIT_HDR) $(URUNIT_OBJ) | prepare
+	$(CC) $(CFLAGS) -DDEBUG $(URUNIT_SRC) $(URUNIT_OBJ) $(LDFLAGS) $(STATIC_LDFLAGS) -o $@
 
 ## install Install urunit in PREFIX
 .PHONY: install

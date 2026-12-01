@@ -72,11 +72,15 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
+#include <unistd.h>
 
 #include "sysops.h"
 #include "urunit.h"
@@ -1219,6 +1223,174 @@ out:
 	return rc;
 }
 
+// A program built into this binary (make EMBED=<path>), started before the
+// root is mounted, so the root mount and the workload run after it: a tracing
+// or monitoring helper that has to be in place first, without adding a file to
+// the initrd. A build without EMBED leaves the weak symbols null and nothing
+// starts.
+//
+// It runs from a memfd through fexecve, as a child of PID 1 that the reaping
+// loop collects, while this initramfs is still the root; switch_root does not
+// touch a process that is already running. Its stdout and stderr go to
+// /dev/kmsg. tracefs is mounted at /sys/kernel/tracing first, since a tracing
+// helper is the usual reason to start something this early.
+//
+// The build fixes when and how it runs:
+//   EMBED_NAME   its argv[0] (default "embedded")
+//   EMBED_WHEN   a path that must exist for it to start, e.g. a device the
+//                kernel offers only when the feature is there; unset, it
+//                always starts
+//   EMBED_READY  a flag that takes a file descriptor, e.g. --ready-fd. When
+//                set, the program gets the write end of a pipe through it and
+//                the init waits, bounded, for one byte before going on; a
+//                program that exits first or stalls is logged and the boot
+//                goes on.
+extern const unsigned char urunit_embed_blob[] __attribute__((weak));
+extern const unsigned char urunit_embed_blob_end[] __attribute__((weak));
+
+#ifndef URUNIT_EMBED_NAME
+#define URUNIT_EMBED_NAME "embedded"
+#endif
+#ifndef URUNIT_EMBED_WHEN
+#define URUNIT_EMBED_WHEN ""
+#endif
+#ifndef URUNIT_EMBED_READY
+#define URUNIT_EMBED_READY ""
+#endif
+
+#define INIT_TRACEFS "/sys/kernel/tracing"
+// How long the init waits for the readiness byte. A boot should not hang on a
+// program that never reports.
+#define INIT_EMBED_READY_MS 3000
+
+int init_embed_wait_ready(int fd, int timeout_ms)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	unsigned char byte;
+	ssize_t n;
+	int rc;
+
+	do {
+		rc = poll(&pfd, 1, timeout_ms);
+	} while (rc < 0 && errno == EINTR);
+	if (rc <= 0)
+		return -1;
+	do {
+		n = read(fd, &byte, 1);
+	} while (n < 0 && errno == EINTR);
+	if (n < 0)
+		return -1;
+	return n == 1;
+}
+
+// Returns a memfd holding the embedded bytes, or -1 with errno set.
+static int init_embed_fd(void)
+{
+	const unsigned char *p = urunit_embed_blob;
+	size_t left = (size_t)(urunit_embed_blob_end - p);
+	int fd;
+
+	fd = memfd_create(URUNIT_EMBED_NAME, MFD_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	while (left > 0) {
+		ssize_t n = write(fd, p, left);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			close(fd);
+			return -1;
+		}
+		p += n;
+		left -= (size_t)n;
+	}
+	return fd;
+}
+
+static void init_start_embedded(const struct init_ctx *c)
+{
+	const char *name = URUNIT_EMBED_NAME;
+	const char *when = URUNIT_EMBED_WHEN;
+	const char *ready_flag = URUNIT_EMBED_READY;
+	int wait = ready_flag[0] != '\0';
+	char ready_arg[16];
+	char *argv[4] = { (char *)name, NULL, NULL, NULL };
+	int ready[2] = { -1, -1 };
+	int fd;
+	int kmsg;
+	pid_t pid;
+	const unsigned char *begin = urunit_embed_blob;
+	const unsigned char *end = urunit_embed_blob_end;
+
+	if (begin == NULL || end <= begin)
+		return;
+	if (when[0] != '\0' && c->ops->exists(when) != 0)
+		return;
+	fd = init_embed_fd();
+	if (fd < 0) {
+		init_log(c, "could not stage %s: %s", name, strerror(errno));
+		return;
+	}
+	if (c->ops->mount("tracefs", INIT_TRACEFS, "tracefs",
+			  MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0 &&
+	    errno != EBUSY)
+		init_log(c, "could not mount tracefs: %s", strerror(errno));
+	if (wait && pipe2(ready, O_CLOEXEC) != 0) {
+		init_log(c, "could not make the readiness pipe for %s: %s",
+			 name, strerror(errno));
+		close(fd);
+		return;
+	}
+	pid = fork();
+	if (pid < 0) {
+		init_log(c, "could not fork for %s: %s", name, strerror(errno));
+		if (wait) {
+			close(ready[0]);
+			close(ready[1]);
+		}
+		close(fd);
+		return;
+	}
+	if (pid == 0) {
+		if (wait) {
+			// The write end crosses the exec; the program closes it
+			// once it is ready.
+			fcntl(ready[1], F_SETFD, 0);
+			snprintf(ready_arg, sizeof(ready_arg), "%d", ready[1]);
+			argv[1] = (char *)ready_flag;
+			argv[2] = ready_arg;
+		}
+		kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+		if (kmsg >= 0) {
+			dup2(kmsg, 1);
+			dup2(kmsg, 2);
+		}
+		fexecve(fd, argv, environ);
+		_exit(127);
+	}
+	close(fd);
+	if (!wait) {
+		init_log(c, "%s started (pid %d)", name, (int)pid);
+		return;
+	}
+	close(ready[1]);
+	switch (init_embed_wait_ready(ready[0], INIT_EMBED_READY_MS)) {
+	case 1:
+		init_log(c, "%s ready (pid %d)", name, (int)pid);
+		break;
+	case 0:
+		init_log(c, "%s (pid %d) exited before it was ready", name,
+			 (int)pid);
+		break;
+	default:
+		init_log(c, "%s (pid %d) not ready after %d ms; going on without "
+			    "waiting", name, (int)pid, INIT_EMBED_READY_MS);
+		break;
+	}
+	close(ready[0]);
+}
+
 int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 	     char **argv, const char *cmdline, int *out_argc,
 	     char ***out_argv)
@@ -1256,6 +1428,9 @@ int init_run(const struct sysops *ops, enum urunit_mode mode, int argc,
 	// The clock comes first, before anything checks a certificate.
 	init_set_clock(&c);
 	init_set_hostname(&c);
+	// Then the embedded program, so the root mount and the workload start
+	// after it.
+	init_start_embedded(&c);
 	if (init_rosetta(&c))
 		return 1;
 
