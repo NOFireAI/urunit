@@ -193,4 +193,18 @@ void agent_free_strings(char **v);
 // status or 128 plus the number of the signal that killed the process.
 int agent_exit_code(int status);
 
+// The accept queue of each agent listener.
+//
+// The event loop accepts between other work, and starting a session waits
+// for the child's exec, so a burst of exec connections waits in this
+// queue. When a vsock queue is full, the guest kernel resets each new
+// connection (virtio_transport_recv_listen). The VMM has already accepted
+// the host side, so the host reads EOF before any frame. listen() clamps
+// the value to net.core.somaxconn.
+#define AGENT_LISTEN_BACKLOG 4096
+
+// Marks the bound socket fd as an agent listener with AGENT_LISTEN_BACKLOG.
+// Returns 0, or -1 with errno set.
+int agent_listen(int fd);
+
 #endif // URUNIT_AGENT_H

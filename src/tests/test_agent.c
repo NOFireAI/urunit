@@ -20,9 +20,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "agent.h"
@@ -332,6 +334,66 @@ static void test_conn_high_water(void)
 	close(sv[1]);
 }
 
+// hull's exec path opens one connection per exec, and a client running
+// many execs at once opens over a hundred while the agent is busy
+// starting sessions. Each of them has to wait in the queue: with the
+// earlier backlog of 8 on vsock, the rest were reset.
+#define BURST 160
+
+static void test_listen_burst(void)
+{
+	struct sockaddr_un sa;
+	int clients[BURST];
+	int lfd, i, ok = 0, want = BURST;
+	FILE *f;
+
+	// listen() clamps the backlog to net.core.somaxconn, so a host that
+	// sets it lower queues fewer. At 65 or fewer, the old unix backlog of 64
+	// queued as many, so the test would prove nothing.
+	f = fopen("/proc/sys/net/core/somaxconn", "r");
+	if (f) {
+		int max;
+
+		if (fscanf(f, "%d", &max) == 1 && max < want)
+			want = max;
+		fclose(f);
+	}
+	if (want <= 65) {
+		fprintf(stderr, "skip listen burst: somaxconn is %d\n", want);
+		return;
+	}
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sun_family = AF_UNIX;
+	// An abstract address: nothing on disk to clean up.
+	snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1,
+		 "urunit-test-listen-%d", (int)getpid());
+	lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (lfd < 0 || bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		HARNESS_FAIL("listener: %s", strerror(errno));
+		if (lfd >= 0)
+			close(lfd);
+		return;
+	}
+	CHECK_EQ_INT(agent_listen(lfd), 0);
+
+	// Nobody accepts, as when the loop is starting a session. A
+	// non-blocking connect fails with EAGAIN once the queue is full.
+	for (i = 0; i < want; i++) {
+		clients[i] = socket(AF_UNIX,
+				    SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+		if (clients[i] >= 0 &&
+		    connect(clients[i], (struct sockaddr *)&sa, sizeof(sa)) == 0)
+			ok++;
+	}
+	CHECK_EQ_INT(ok, want);
+
+	for (i = 0; i < want; i++)
+		if (clients[i] >= 0)
+			close(clients[i]);
+	close(lfd);
+}
+
 static void test_agentlog_drops(void)
 {
 	char buf[4096];
@@ -398,6 +460,7 @@ int run_agent_tests(void)
 	test_outq();
 	test_conn_frames();
 	test_conn_high_water();
+	test_listen_burst();
 	test_agentlog_drops();
 	return harness_failures - start;
 }

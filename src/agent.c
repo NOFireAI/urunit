@@ -1262,7 +1262,7 @@ static int agent_listen_vsock(void)
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
 		goto fail;
 	step = "listen";
-	if (listen(fd, 8) < 0)
+	if (agent_listen(fd) < 0)
 		goto fail;
 	agent_log("listening on vsock port %d", AGENT_VSOCK_PORT);
 	agent_listener_start(fd, "vsock");
@@ -1274,6 +1274,11 @@ fail:
 	agent_log("vsock transport unavailable: vsock %s: %s; retrying", step,
 		  strerror(e));
 	return -1;
+}
+
+int agent_listen(int fd)
+{
+	return listen(fd, AGENT_LISTEN_BACKLOG);
 }
 
 static int agent_listen_unix(const char *path)
@@ -1294,7 +1299,7 @@ static int agent_listen_unix(const char *path)
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
 		goto fail;
 	step = "listen";
-	if (listen(fd, 64) < 0)
+	if (agent_listen(fd) < 0)
 		goto fail;
 	agent_log("listening on unix socket %s", path);
 	agent_listener_start(fd, "unix");
