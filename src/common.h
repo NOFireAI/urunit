@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -91,12 +92,24 @@ int power_button_pressed(void);
 // main.c. The parsed values point inside the buffer that holds the
 // configuration, so that buffer has to outlive them.
 
+// rlimit_config: One resource limit of the configuration, an
+// "RLIMIT:<name>:<soft>:<hard>" record of the process section. name points
+// inside the configuration buffer.
+struct rlimit_config {
+	const char *name;
+	int        resource;
+	rlim_t     soft;
+	rlim_t     hard;
+};
+
 struct process_config {
 	uint32_t uid;
 	uint32_t gid;
 	char     *wdir;
 	uint32_t argc;
 	char     **argv;
+	uint32_t rlimit_count;
+	struct rlimit_config *rlimits;
 };
 
 struct app_exec_config {
@@ -123,7 +136,10 @@ int is_field(const char *rec, const char *key);
 int get_uint_val(char *str, uint32_t *value);
 int get_string_val(char *str, char **value);
 int parse_envs(struct record_iter *iter, char ***envs, char **path_env);
+int rlimit_resource(const char *name);
+int parse_rlimit(char *rec, struct rlimit_config *rl);
 int parse_process_config(struct record_iter *iter, struct process_config **pconf);
+int apply_rlimits(const struct process_config *pconf);
 int parse_net_config(struct record_iter *iter, struct net_config **nconf);
 int parse_block_config(struct record_iter *iter, struct block_config ***bconf);
 void free_block_config(struct block_config **bentries);

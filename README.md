@@ -177,6 +177,8 @@ WD:  <working_directory>
 ARC: <number_of_application_arguments>
 ARV: <application_argument>
 ...
+RLIMIT:<name>:<soft>:<hard>
+...
 UCE
 UBS
 ID: <serial_id>
@@ -194,6 +196,16 @@ Inside the `UCS` section, the application command is optional: `ARC` holds the
 number of arguments and is followed by exactly that many `ARV` lines, one per
 argument, each taken verbatim. It is used when `urunit` is started without a
 command line, in which case the command from the configuration is executed.
+
+`RLIMIT` records, also optional and repeatable, set resource limits. `name` is
+the OCI name of the limit (`RLIMIT_NOFILE`, `RLIMIT_NPROC`, `RLIMIT_CORE`,
+`RLIMIT_STACK`, ..., as in `process.rlimits` of the runtime spec), and `soft`
+and `hard` are decimal, with `RLIM_INFINITY` written as its value
+(18446744073709551615). The supervisor sets them on itself before it starts the
+exec agent and the application, so both inherit them, and so does every exec
+session. A malformed record, an unknown name, a soft limit above the hard one
+or a limit the kernel refuses is reported and skipped; the guest still boots.
+A `urunit` from before `RLIMIT` skips these records as unknown fields.
 
 The `UNS` section is optional and provides the network configuration for
 guests that can not get it from the kernel command line: `IP` is the IPv4

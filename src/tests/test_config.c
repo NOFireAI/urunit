@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 #include "common.h"
 #include "harness.h"
@@ -347,6 +348,86 @@ static void test_fc_block_ids(void)
 	free(buf);
 }
 
+// The resource limits travel as RLIMIT records of the process section, with
+// their OCI names. RLIM_INFINITY is its decimal value. A malformed record, an
+// unknown name, a value past 64 bits or a soft limit above the hard one is
+// skipped, and the rest of the configuration still loads.
+static void test_rlimits(void)
+{
+	static const char conf_text[] =
+		"UES\0UEE\0UCS\0UID:0\0GID:0\0WD:/\0"
+		"RLIMIT:RLIMIT_NOFILE:65536:65536\0"
+		"RLIMIT:RLIMIT_CORE:0:18446744073709551615\0"
+		"RLIMIT:RLIMIT_BOGUS:1:1\0"
+		"RLIMIT:RLIMIT_STACK:2:1\0"
+		"RLIMIT:RLIMIT_CPU:-1:5\0"
+		"RLIMIT:RLIMIT_NPROC:4096\0"
+		"RLIMIT:RLIMIT_FSIZE:0:18446744073709551616\0"
+		"RLIMIT:RLIMIT_STACK:8388608:67108864\0"
+		"UCE\0UBS\0UBE\0";
+	struct app_exec_config *conf;
+	char *buf = NULL;
+
+	conf = parse_config(conf_text, sizeof(conf_text) - 1, &buf);
+	CHECK(conf != NULL);
+	if (conf && conf->pr_conf) {
+		struct process_config *p = conf->pr_conf;
+
+		CHECK_EQ_STR(p->wdir, "/");
+		CHECK_EQ_INT(p->rlimit_count, 3);
+		if (p->rlimit_count == 3) {
+			CHECK_EQ_STR(p->rlimits[0].name, "RLIMIT_NOFILE");
+			CHECK_EQ_INT(p->rlimits[0].resource, RLIMIT_NOFILE);
+			CHECK(p->rlimits[0].soft == 65536);
+			CHECK(p->rlimits[0].hard == 65536);
+			CHECK_EQ_STR(p->rlimits[1].name, "RLIMIT_CORE");
+			CHECK(p->rlimits[1].soft == 0);
+			CHECK(p->rlimits[1].hard == RLIM_INFINITY);
+			CHECK_EQ_STR(p->rlimits[2].name, "RLIMIT_STACK");
+			CHECK(p->rlimits[2].soft == 8388608);
+			CHECK(p->rlimits[2].hard == 67108864);
+		}
+	} else {
+		HARNESS_FAIL("expected a process section");
+	}
+	free_app_config(conf);
+	free(buf);
+}
+
+// apply_rlimits sets the limits on the calling process and skips the ones
+// the kernel refuses. Raising a hard limit needs CAP_SYS_RESOURCE, so this
+// only lowers RLIMIT_CORE, which an unprivileged process may do.
+static void test_apply_rlimits(void)
+{
+	struct rlimit before, after;
+	struct rlimit_config rl[2];
+	struct process_config p;
+
+	if (getrlimit(RLIMIT_CORE, &before) != 0) {
+		HARNESS_FAIL("getrlimit RLIMIT_CORE");
+		return;
+	}
+	memset(&p, 0, sizeof(p));
+	rl[0].name = "RLIMIT_CORE";
+	rl[0].resource = RLIMIT_CORE;
+	rl[0].soft = 0;
+	rl[0].hard = before.rlim_max;
+	// soft above hard: EINVAL, reported and skipped.
+	rl[1].name = "RLIMIT_CORE";
+	rl[1].resource = RLIMIT_CORE;
+	rl[1].soft = 2;
+	rl[1].hard = 1;
+	p.rlimits = rl;
+	p.rlimit_count = 2;
+
+	CHECK_EQ_INT(apply_rlimits(&p), 1);
+	CHECK(getrlimit(RLIMIT_CORE, &after) == 0);
+	CHECK(after.rlim_cur == 0);
+	CHECK(after.rlim_max == before.rlim_max);
+	CHECK_EQ_INT(apply_rlimits(NULL), 0);
+	setrlimit(RLIMIT_CORE, &before);
+}
+
 int run_config_tests(void)
 {
 	int start = harness_failures;
@@ -356,6 +437,8 @@ int run_config_tests(void)
 	test_legacy_with_zero_padding();
 	test_empty_sections();
 	test_fc_block_ids();
+	test_rlimits();
+	test_apply_rlimits();
 
 	return harness_failures - start;
 }
