@@ -52,7 +52,8 @@
 //   /urunc-rosetta     register Rosetta
 //   root               see above
 //   /urunc-env         exported
-//   /newroot/tmp       a tmpfs 1777 with /urunit.conf, chmod 1777 without
+//   /newroot/tmp       a tmpfs 1777 with /urunit.conf and no hull files,
+//                      chmod 1777 otherwise
 //   network files      /urunc-resolv.conf, /urunc-hosts and /urunc-hostname
 //                      into /newroot/etc. With hull's files and no
 //                      /urunc-resolv.conf, the resolver lines of
@@ -812,11 +813,13 @@ static int init_stage(const struct init_ctx *c)
 			   "could not set URUNIT_CONFIG");
 }
 
-// Prepares /newroot/tmp. With urunit.conf it is a tmpfs, as the urunit
-// before the early init mounted whenever it had a URUNIT_CONFIG. Otherwise
-// the image's /tmp gets mode 1777: an OCI image unpacked on macOS often has
-// a 0755 /tmp, and the container runtime contract is a writable 01777 one.
-// A chmod that fails is logged.
+// Prepares /newroot/tmp:
+// - A Linux host boot (urunit.conf, no hull files) gets an empty tmpfs, as
+//   urunit mounted before the early init existed.
+// - Every other boot, including hull, keeps the image's /tmp and sets it to a
+//   mode of 1777, which containers expect. Images unpacked on macOS often
+//   have a 0755 /tmp. A chmod that fails is logged.
+// hull's urunit.conf only carries resource limits, so it does not change /tmp.
 static int init_tmp(const struct init_ctx *c)
 {
 	const struct sysops *ops = c->ops;
@@ -824,7 +827,7 @@ static int init_tmp(const struct init_ctx *c)
 	if (init_failed(c, ops->mkdir_p(INIT_NEWROOT "/tmp", 0755),
 			"could not create " INIT_NEWROOT "/tmp"))
 		return 1;
-	if (init_exists(c, "/urunit.conf"))
+	if (init_exists(c, "/urunit.conf") && !c->hull)
 		return init_failed(c, ops->mount("tmpfs", INIT_NEWROOT "/tmp",
 						 "tmpfs", MS_NOSUID | MS_NODEV,
 						 "mode=1777"),
