@@ -151,6 +151,15 @@ dynamic_debug: $(URUNIT_BIN_DYNAMIC_DEBUG)
 check: $(URUNIT_BIN_TEST)
 	$(URUNIT_BIN_TEST)
 
+#? URUNIT_BIN the urunit test_go drives (default: urunit_static). Build it with
+#? musl: a static glibc build fails the user lookups.
+URUNIT_BIN ?= $(URUNIT_BIN_STATIC)
+
+## test_go Run the Go packages' tests, the protocol ones against URUNIT_BIN (Linux only).
+.PHONY: test_go
+test_go: $(URUNIT_BIN)
+	cd go && URUNIT_BIN=$(URUNIT_BIN) go test -count=1 ./...
+
 $(BUILD_DIR):
 	mkdir -p $@
 

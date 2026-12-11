@@ -1,8 +1,9 @@
 name: Unit tests
 
 # Builds urunit and runs the C unit tests (make check) with glibc on the
-# Ubuntu runners and with musl in Alpine, as the images ship it. FreeBSD is
-# built by the image workflows.
+# Ubuntu runners and with musl in Alpine, as the images ship it, and the Go
+# module's tests against the static binary (make test_go). FreeBSD is built by
+# the image workflows.
 
 on:
   pull_request:
@@ -44,3 +45,35 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/src -w /src docker.io/library/alpine:3.20 \
             sh -c 'apk add -q build-base linux-headers && make static check BUILD_DIR=/tmp/dist'
+
+  go:
+    name: make test_go (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@b09bb98e06d4d774595224525879c09bc6e98c40 # v2.20.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Build urunit with musl
+        run: |
+          docker run --rm -v "$PWD":/src -w /src docker.io/library/alpine:3.20 \
+            sh -c 'apk add -q build-base linux-headers && make static BUILD_DIR=/src/dist-musl'
+
+      - name: Vet and test
+        run: |
+          (cd go && go vet ./...)
+          make test_go URUNIT_BIN="$PWD/dist-musl/urunit_static"
