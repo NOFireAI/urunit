@@ -15,6 +15,7 @@
 package urunitconf
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -45,6 +46,38 @@ func TestNoArgsWritesNoCommand(t *testing.T) {
 	want := "UES\x00UEE\x00UCS\x00UID:0\x00GID:0\x00WD:/\x00UCE\x00UBS\x00UBE\x00"
 	if got := c.String(); got != want {
 		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+// urunit reads RLIMIT:<name>:<soft>:<hard>, soft before hard, the reverse of
+// the field order.
+func TestRlimitsFollowTheCommand(t *testing.T) {
+	c := Config{Proc: Process{
+		WorkDir: "/",
+		Args:    []string{"sh"},
+		Rlimits: []Rlimit{
+			{Type: "RLIMIT_NOFILE", Hard: 65536, Soft: 1024},
+			{Type: "RLIMIT_CORE", Hard: math.MaxUint64, Soft: 0},
+		},
+	}}
+	want := "UES\x00UEE\x00UCS\x00UID:0\x00GID:0\x00WD:/\x00ARC:1\x00ARV:sh\x00" +
+		"RLIMIT:RLIMIT_NOFILE:1024:65536\x00" +
+		"RLIMIT:RLIMIT_CORE:0:18446744073709551615\x00" +
+		"UCE\x00UBS\x00UBE\x00"
+	if got := c.String(); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestRlimitConvertsFromTheRuntimeSpec(t *testing.T) {
+	type posixRlimit struct { // runtime-spec's specs.POSIXRlimit, tags dropped
+		Type string
+		Hard uint64
+		Soft uint64
+	}
+	r := Rlimit(posixRlimit{Type: "RLIMIT_NOFILE", Hard: 2, Soft: 1})
+	if r.Soft != 1 || r.Hard != 2 {
+		t.Fatalf("got %+v", r)
 	}
 }
 

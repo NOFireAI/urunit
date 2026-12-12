@@ -37,13 +37,25 @@ const (
 	pad       = "PAD"
 )
 
-// Process is the identity, working directory and command of the application.
-// An empty Args leaves the command to the kernel command line.
+// Process is the identity, working directory, command and resource limits of
+// the application. An empty Args leaves the command to the kernel command
+// line.
 type Process struct {
 	UID     uint32
 	GID     uint32
 	WorkDir string
 	Args    []string
+	Rlimits []Rlimit
+}
+
+// Rlimit is a resource limit urunit sets before it starts the application.
+// Type is the OCI name of the limit, such as RLIMIT_NOFILE, and
+// math.MaxUint64 means no limit. The fields are those of the runtime spec's
+// POSIXRlimit, in the same order, so one converts to the other.
+type Rlimit struct {
+	Type string
+	Hard uint64
+	Soft uint64
 }
 
 // Block is a block volume urunit mounts: the device it finds by ID, at
@@ -77,6 +89,10 @@ func (c Config) String() string {
 			for _, a := range c.Proc.Args {
 				w.record("ARV:", a)
 			}
+		}
+		for _, r := range c.Proc.Rlimits {
+			w.record("RLIMIT:", r.Type, ":", strconv.FormatUint(r.Soft, 10), ":",
+				strconv.FormatUint(r.Hard, 10))
 		}
 	})
 	w.section(blkStart, blkEnd, func() {
