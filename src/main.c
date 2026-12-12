@@ -50,6 +50,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -479,6 +480,161 @@ int get_string_val(char *str, char **value) {
 	return -1;
 }
 
+// rlimit_names: The resource limits urunit sets, by their OCI names
+// (process.rlimits[].type in the runtime spec), which are the names of the
+// RLIMIT_* constants.
+static const struct {
+	const char *name;
+	int        resource;
+} rlimit_names[] = {
+#ifdef RLIMIT_AS
+	{ "RLIMIT_AS",         RLIMIT_AS },
+#endif
+	{ "RLIMIT_CORE",       RLIMIT_CORE },
+	{ "RLIMIT_CPU",        RLIMIT_CPU },
+	{ "RLIMIT_DATA",       RLIMIT_DATA },
+	{ "RLIMIT_FSIZE",      RLIMIT_FSIZE },
+#ifdef RLIMIT_LOCKS
+	{ "RLIMIT_LOCKS",      RLIMIT_LOCKS },
+#endif
+#ifdef RLIMIT_MEMLOCK
+	{ "RLIMIT_MEMLOCK",    RLIMIT_MEMLOCK },
+#endif
+#ifdef RLIMIT_MSGQUEUE
+	{ "RLIMIT_MSGQUEUE",   RLIMIT_MSGQUEUE },
+#endif
+#ifdef RLIMIT_NICE
+	{ "RLIMIT_NICE",       RLIMIT_NICE },
+#endif
+	{ "RLIMIT_NOFILE",     RLIMIT_NOFILE },
+#ifdef RLIMIT_NPROC
+	{ "RLIMIT_NPROC",      RLIMIT_NPROC },
+#endif
+#ifdef RLIMIT_RSS
+	{ "RLIMIT_RSS",        RLIMIT_RSS },
+#endif
+#ifdef RLIMIT_RTPRIO
+	{ "RLIMIT_RTPRIO",     RLIMIT_RTPRIO },
+#endif
+#ifdef RLIMIT_RTTIME
+	{ "RLIMIT_RTTIME",     RLIMIT_RTTIME },
+#endif
+#ifdef RLIMIT_SIGPENDING
+	{ "RLIMIT_SIGPENDING", RLIMIT_SIGPENDING },
+#endif
+	{ "RLIMIT_STACK",      RLIMIT_STACK },
+};
+
+// rlimit_resource: Converts an OCI resource limit name (e.g. "RLIMIT_NOFILE")
+// to the resource of setrlimit(2).
+//
+// Return value:
+// The resource, or -1 when the name is unknown on this platform.
+int rlimit_resource(const char *name) {
+	for (size_t i = 0; i < sizeof(rlimit_names) / sizeof(rlimit_names[0]); i++) {
+		if (strcmp(name, rlimit_names[i].name) == 0)
+			return rlimit_names[i].resource;
+	}
+	return -1;
+}
+
+// parse_rlim: Converts a decimal string to rlim_t. Only digits are taken:
+// strtoull would accept a sign, and turn "-1" into the largest value.
+// The OCI runtime spec writes RLIM_INFINITY as 18446744073709551615, the
+// largest uint64, which is its value on 64-bit Linux. Elsewhere
+// RLIM_INFINITY is smaller (INT64_MAX on FreeBSD, where rlim_t is signed),
+// so that value is mapped to RLIM_INFINITY, and any other value above
+// RLIM_INFINITY, the largest limit, is rejected. That also rejects values
+// that do not fit in rlim_t, without comparing signed and unsigned.
+static int parse_rlim(const char *str, rlim_t *value) {
+	unsigned long long val = 0;
+	char *end = NULL;
+
+	if (!isdigit((unsigned char)*str))
+		return -1;
+	errno = 0;
+	val = strtoull(str, &end, 10);
+	if (errno == ERANGE || *end != '\0')
+		return -1;
+	if (val == ULLONG_MAX) {
+		*value = RLIM_INFINITY;
+		return 0;
+	}
+	if (val > (unsigned long long)RLIM_INFINITY)
+		return -1;
+	*value = (rlim_t)val;
+	return 0;
+}
+
+// parse_rlimit: Parses an "RLIMIT:<name>:<soft>:<hard>" record of the process
+// section, where name is an OCI name (RLIMIT_NOFILE etc.) and soft and hard
+// are decimal. The record is split in place, so rl->name points inside it.
+//
+// Arguments:
+// 1. rec:	The record. It is altered.
+// 2. rl:	Will hold the limit.
+//
+// Return value:
+// 0 on success. -1 when the record is malformed or names a limit this
+// platform does not have; rl is then not to be used.
+int parse_rlimit(char *rec, struct rlimit_config *rl) {
+	char *name = rec + sizeof("RLIMIT:") - 1;
+	char *soft = NULL;
+	char *hard = NULL;
+
+	soft = strchr(name, ':');
+	if (!soft)
+		return -1;
+	*soft++ = '\0';
+	hard = strchr(soft, ':');
+	if (!hard)
+		return -1;
+	*hard++ = '\0';
+
+	rl->name = name;
+	rl->resource = rlimit_resource(name);
+	if (rl->resource < 0)
+		return -1;
+	if (parse_rlim(soft, &rl->soft) != 0 || parse_rlim(hard, &rl->hard) != 0)
+		return -1;
+	if (rl->soft > rl->hard)
+		return -1;
+	return 0;
+}
+
+// apply_rlimits: Sets the resource limits of the configuration on the calling
+// process. The supervisor calls it before it forks the agent and the
+// application, so both inherit the limits. A limit the kernel refuses (e.g. a
+// hard RLIMIT_NOFILE above fs.nr_open) is reported and skipped: the guest
+// still boots, with that limit as the kernel set it.
+//
+// Arguments:
+// 1. pconf:	The process configuration. It can be NULL.
+//
+// Return value:
+// The number of limits that could not be set.
+int apply_rlimits(const struct process_config *pconf) {
+	int failed = 0;
+
+	if (!pconf)
+		return 0;
+	for (uint32_t i = 0; i < pconf->rlimit_count; i++) {
+		const struct rlimit_config *rl = &pconf->rlimits[i];
+		struct rlimit lim = { .rlim_cur = rl->soft, .rlim_max = rl->hard };
+
+		if (setrlimit(rl->resource, &lim) != 0) {
+			fprintf(stderr, "urunit: could not set %s to %llu:%llu: %s\n",
+				rl->name, (unsigned long long)rl->soft,
+				(unsigned long long)rl->hard, strerror(errno));
+			failed++;
+			continue;
+		}
+		DEBUG_PRINTF("Set %s to %llu:%llu\n", rl->name,
+			     (unsigned long long)rl->soft, (unsigned long long)rl->hard);
+	}
+	return failed;
+}
+
 // parse_process_config: Parses the process configuration with the following
 // records:
 // UCS
@@ -487,7 +643,11 @@ int get_string_val(char *str, char **value) {
 // WD:<working directory>
 // ARC:<number of arguments>      (optional, followed by ARC records of)
 // ARV:<argument>                 (taken verbatim)
+// RLIMIT:<name>:<soft>:<hard>    (optional, repeatable; see parse_rlimit)
 // UCE
+// A malformed RLIMIT record, or one naming a limit this platform does not
+// have, is reported and skipped, so the application still runs. Records with
+// other keys are skipped too, which is how an older urunit ignores RLIMIT.
 // The "UCS" record is already consumed by the caller. The caller is
 // responsible to free the returned process_config.
 //
@@ -565,6 +725,24 @@ int parse_process_config(struct record_iter *iter, struct process_config **pconf
 			}
 			conf->argv[found_argv++] = rec + 4;
 			DEBUG_PRINTF("Found argument %s\n", rec + 4);
+		} else if (is_field(rec, "RLIMIT")) {
+			struct rlimit_config rl = { 0 };
+
+			if (!conf->rlimits) {
+				// Every record up to UCE is at most one limit.
+				size_t cap = count_records(*iter, "UCE") + 1;
+
+				conf->rlimits = calloc(cap, sizeof(struct rlimit_config));
+				if (!conf->rlimits) {
+					fprintf(stderr, "Failed to allocate memory for the resource limits\n");
+					break;
+				}
+			}
+			if (parse_rlimit(rec, &rl) != 0) {
+				fprintf(stderr, "Warning: Ignoring resource limit %s\n", rec);
+				continue;
+			}
+			conf->rlimits[conf->rlimit_count++] = rl;
 		} else if (strcmp(rec, "UCE") == 0) {
 			if (conf->argv != NULL && found_argv != conf->argc) {
 				fprintf(stderr, "Expected %u arguments, found %u\n", conf->argc, found_argv);
@@ -578,6 +756,7 @@ int parse_process_config(struct record_iter *iter, struct process_config **pconf
 	if (!rec)
 		fprintf(stderr, "Invalid format of application execution environment configuration. \"UCE\" was not found\n");
 	free(conf->argv);
+	free(conf->rlimits);
 	free(conf);
 	return -1;
 }
@@ -766,8 +945,10 @@ void free_app_config(struct app_exec_config *config) {
 	if (!config)
 		return;
 	free(config->envs);
-	if (config->pr_conf)
+	if (config->pr_conf) {
 		free(config->pr_conf->argv);
+		free(config->pr_conf->rlimits);
+	}
 	free(config->pr_conf);
 	free_block_config(config->blk_conf);
 	free(config->net_conf);
@@ -885,8 +1066,10 @@ struct app_exec_config *get_config_from_file(char *file, char **sbuf) {
 
 get_env_vars_error_free:
 	free(env_vars);
-	if (pconf)
+	if (pconf) {
 		free(pconf->argv);
+		free(pconf->rlimits);
+	}
 	free(pconf);
 	free_block_config(bconf);
 	free(nconf);
@@ -1608,6 +1791,31 @@ static void watch_power_buttons(void) {
 	}
 }
 
+// supervisor_rlimits: Sets the resource limits of the configuration on the
+// supervisor, before it forks the agent and the application, so that both,
+// and every exec session the agent starts, inherit them. The application
+// child reads the configuration again for everything else. A configuration
+// that does not load is left for the child to report: the limits are skipped
+// and the boot goes on.
+//
+// Linux only for now: on FreeBSD loading the configuration mounts /tmp, which
+// the child would then mount a second time.
+static void supervisor_rlimits(void) {
+#ifdef __linux__
+	struct app_exec_config *config = NULL;
+	char *config_buf = NULL;
+
+	if (load_app_config(&config, &config_buf) != 0) {
+		fprintf(stderr, "urunit: no resource limits set, the configuration did not load\n");
+		return;
+	}
+	if (config)
+		apply_rlimits(config->pr_conf);
+	free_app_config(config);
+	free(config_buf);
+#endif
+}
+
 int supervise_main(int argc, char *argv[]) {
 	pid_t app_pid;
 	int ret = 0;
@@ -1636,6 +1844,9 @@ int supervise_main(int argc, char *argv[]) {
 	}
 
 	watch_power_buttons();
+
+	// Before the forks below, so the agent and the app inherit the limits.
+	supervisor_rlimits();
 
 	// The agent is started before the app, as urunit's own child, so that
 	// urunit reaps it too. A failure to start it is reported and does not

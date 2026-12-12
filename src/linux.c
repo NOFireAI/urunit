@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 
 #include "common.h"
+#include "urunit.h"
 
 #define ETH0_IF "eth0"
 
@@ -204,10 +205,10 @@ static int tmp_is_mounted(void) {
 // sysfs again on top of itself fails with EBUSY, which therefore means that the
 // filesystem is already there. So does EPERM, when the filesystem is usable.
 //
-// It also mounts a tmpfs on /tmp, unless /tmp is a mount point already. The
-// early init of a container boot mounts one when it stages urunit.conf, and
-// mounting another on top would hide the staged files. Any other boot has no
-// early init, so this is where applications get a writable /tmp.
+// It also mounts a tmpfs on /tmp, but only on a boot without the early init,
+// where nothing else gives applications a writable /tmp. When the early init
+// has run (URUNIT_STAGED_BIN exists), it has already prepared /tmp (see
+// init_tmp()), and a tmpfs mounted here would hide that /tmp.
 //
 // Arguments:
 // No arguments.
@@ -239,7 +240,8 @@ int mount_special_fs(void) {
 
 	// A writable /tmp is expected by most applications. Unlike /proc and
 	// /sys, urunit does not itself depend on it, so a failure is not fatal.
-	if (!tmp_is_mounted() && ensure_dir("/tmp") == 0) {
+	if (!tmp_is_mounted() && access(URUNIT_STAGED_BIN, F_OK) != 0 &&
+	    ensure_dir("/tmp") == 0) {
 		ret = mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID|MS_NODEV, "mode=1777");
 		if (ret < 0) {
 			perror("mount /tmp");
