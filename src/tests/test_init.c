@@ -983,9 +983,10 @@ static void test_init_exports_env(void)
 	free_argv(out);
 }
 
-// Scenario 10: URUNIT_POWEROFF and URUNIT_DEFROUTE keep their meaning. The
-// early init runs in the process that goes on as the supervisor, so it must
-// leave the environment alone and the supervisor must still see both.
+// Scenario 10: URUNIT_POWEROFF, URUNIT_DEFROUTE and URUNIT_MTU keep their
+// meaning. The early init runs in the process that goes on as the supervisor,
+// so it must leave the environment alone and the supervisor must still see
+// them.
 static void test_init_env_switches(void)
 {
 	char *argv[] = { "/init", "/bin/true", NULL };
@@ -995,17 +996,31 @@ static void test_init_env_switches(void)
 
 	unsetenv("URUNIT_POWEROFF");
 	unsetenv("URUNIT_DEFROUTE");
+	unsetenv("URUNIT_MTU");
 	CHECK_EQ_INT(reboot_command(), LINUX_REBOOT_CMD_RESTART);
 	CHECK_EQ_INT(wants_default_route(), 0);
+	CHECK_EQ_INT(wanted_mtu(), 0);
+	// A value that is no MTU sets none.
+	setenv("URUNIT_MTU", "67", 1);
+	CHECK_EQ_INT(wanted_mtu(), 0);
+	setenv("URUNIT_MTU", "65536", 1);
+	CHECK_EQ_INT(wanted_mtu(), 0);
+	setenv("URUNIT_MTU", "1450x", 1);
+	CHECK_EQ_INT(wanted_mtu(), 0);
+	setenv("URUNIT_MTU", "", 1);
+	CHECK_EQ_INT(wanted_mtu(), 0);
 
 	setenv("URUNIT_POWEROFF", "1", 1);
 	setenv("URUNIT_DEFROUTE", "1", 1);
+	setenv("URUNIT_MTU", "1450", 1);
 	fake_reset();
 	rc = init_run(&fake_ops, 2, argv,
 		      "root=fs0 rootfstype=virtiofs", &out_argc, &out);
 	CHECK_EQ_INT(rc, 0);
 	CHECK_EQ_INT(reboot_command(), LINUX_REBOOT_CMD_POWER_OFF);
 	CHECK_EQ_INT(wants_default_route(), 1);
+	CHECK_EQ_INT(wanted_mtu(), 1450);
+	unsetenv("URUNIT_MTU");
 	free_argv(out);
 	out = NULL;
 

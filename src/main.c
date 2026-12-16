@@ -1578,6 +1578,32 @@ int wants_default_route(void) {
 	return set;
 }
 
+// wanted_mtu: Returns the MTU that URUNIT_MTU asks for, in the environment
+// or as a boot variable, or 0 when it is unset or no MTU an IPv4 interface
+// takes (68 to 65535).
+int wanted_mtu(void) {
+	const char *env = getenv("URUNIT_MTU");
+	char *boot = NULL;
+	char *end = NULL;
+	long mtu = 0;
+
+	if (env == NULL) {
+		boot = get_boot_var("URUNIT_MTU");
+		env = boot;
+	}
+	if (env != NULL && env[0] != '\0') {
+		errno = 0;
+		mtu = strtol(env, &end, 10);
+		if (errno != 0 || *end != '\0' || mtu < 68 || mtu > 65535) {
+			fprintf(stderr, "Ignoring URUNIT_MTU=%s\n", env);
+			mtu = 0;
+		}
+	}
+	free(boot);
+
+	return (int)mtu;
+}
+
 // forward_signal: Sends a signal urunit received to the application. As PID
 // 1, urunit gets only the signals it handles, so without this a SIGTERM to
 // the guest init does nothing.
@@ -1691,6 +1717,7 @@ int supervise_main(int argc, char *argv[]) {
 	pid_t app_pid;
 	int ret = 0;
 	int app_exitcode = -1;
+	int mtu = 0;
 
 	// When started by the kernel as init we may have no console yet.
 	setup_console();
@@ -1698,6 +1725,13 @@ int supervise_main(int argc, char *argv[]) {
 	// The kernel may mount the root read-only (FreeBSD does); remount it
 	// read-write for the application, regardless of the configuration.
 	remount_root_rw();
+
+	// The monitor may give the guest no MTU, and the interface then keeps
+	// the driver's default, whatever the host's network carries.
+	mtu = wanted_mtu();
+	if (mtu != 0 && set_mtu(mtu) != 0) {
+		fprintf(stderr, "Failed to set the MTU of eth0 to %d\n", mtu);
+	}
 
 	if (wants_default_route()) {
 		DEBUG_PRINT("URUNIT_DEFROUTE was set\n");

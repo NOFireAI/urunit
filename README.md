@@ -14,6 +14,8 @@ The key features of `urunit` are:
 - Reaping all zombie processes.
 - Setting the default route to eth0, if `URUNIT_DEFROUTE` environment variable
   is set.
+- Setting the MTU of eth0 to the value of the `URUNIT_MTU` environment
+  variable, if it is set.
 - Reading and setting the environment variables for an application from a file.
 - Reading and setting the execution environment configuration for a process from a file.
 - Reading and mounting attached block devices defined in the configuration file.

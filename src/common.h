@@ -71,6 +71,7 @@ int mount_special_fs(void);
 int mount_block_vols(struct block_config **vols);
 int configure_network(struct net_config *net);
 int set_default_route(void);
+int set_mtu(int mtu);
 void unmount_external(void);
 int set_subreaper(void);
 int setup_controlling_tty(void);
@@ -80,6 +81,7 @@ void request_reboot(void);
 int reboot_command(void);
 // Nonzero when URUNIT_DEFROUTE asks for a default route through the gateway.
 int wants_default_route(void);
+int wanted_mtu(void);
 
 void request_poweroff(void);
 int open_power_buttons(void);

@@ -685,6 +685,15 @@ int set_default_route(void) {
 	return 0;
 }
 
+// set_mtu: On FreeBSD the interface keeps the MTU its driver gives it.
+//
+// Return value:
+// It always returns 0.
+int set_mtu(int mtu) {
+	(void)mtu;
+	return 0;
+}
+
 // unmount_external: Unmounts all block based filesystems except the root.
 void unmount_external(void) {
 	struct statfs *mntbuf = NULL;

@@ -313,6 +313,39 @@ int mount_block_vols(struct block_config **vols) {
 	return 0;
 }
 
+// set_mtu: Sets the MTU of eth0.
+//
+// Arguments:
+// 1. mtu: The MTU in bytes.
+//
+// Return value:
+// On success 0 is returned. Otherwise a non-zero value is returned.
+int set_mtu(int mtu) {
+	struct ifreq ifr;
+	int sockfd;
+	int ret = 0;
+
+	sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (sockfd == -1) {
+		perror("socket creation failed");
+		return 1;
+	}
+
+	memset(&ifr, 0, sizeof(ifr));
+	strncpy(ifr.ifr_name, ETH0_IF, IFNAMSIZ - 1);
+	ifr.ifr_mtu = mtu;
+
+	DEBUG_PRINTF("Setting the MTU of eth0 to %d\n", mtu);
+	ret = ioctl(sockfd, SIOCSIFMTU, &ifr);
+	if (ret < 0) {
+		perror("ioctl SIOCSIFMTU");
+	}
+
+	close(sockfd);
+
+	return ret;
+}
+
 // set_default_route: Sets the default network route to eth0.
 //
 // Arguments:
