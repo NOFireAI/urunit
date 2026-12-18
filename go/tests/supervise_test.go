@@ -71,9 +71,7 @@ func requireNoReboot(t *testing.T) {
 func TestSupervisorRunsAppAndAgent(t *testing.T) {
 	requireNoReboot(t)
 	dir := t.TempDir()
-	cfg := filepath.Join(dir, "urunit.conf")
 	marker := filepath.Join(dir, "marker")
-	release := filepath.Join(dir, "release")
 	sock := agentSocketPath(t)
 
 	// The configuration is what a runtime writes: NUL-terminated records, a
@@ -82,31 +80,9 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 		Env:  []string{"SUPERVISED=from-config", "MULTI=line1\nline2", "UEE_MODE=1", "LAST=ok"},
 		Proc: urunitconf.Process{UID: uint32(os.Getuid()), GID: uint32(os.Getgid()), WorkDir: dir}, //nolint:gosec // G115: Linux uids and gids are 32-bit
 	}.String()
-	if err := os.WriteFile(cfg, []byte(conf), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
 	script := `printf '%s|%s|%s|%s|%s' "$SUPERVISED" "$MULTI" "$UEE_MODE" "$LAST" "$(pwd)" > "$1.tmp" && mv "$1.tmp" "$1"; ` +
 		`while [ ! -e "$2" ]; do sleep 0.05; done; exit 3`
-	cmd := exec.Command(agentBin, "/bin/sh", "-c", script, "sh", marker, release)
-	cmd.Env = append(os.Environ(),
-		"URUNIT_MODE=supervise",
-		"URUNIT_CONFIG="+cfg,
-		"URUNIT_STAGED_BIN="+agentBin,
-		"URUNIT_AGENT_TRANSPORT=unix:"+sock)
-	var log strings.Builder
-	cmd.Stderr = &log
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start supervisor: %v", err)
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		if t.Failed() {
-			t.Logf("supervisor log:\n%s", log.String())
-		}
-	})
+	_, shutdown := startSupervisor(t, dir, sock, conf, script)
 
 	// The app runs with the environment of the configuration.
 	if !waitFor(testDeadline, func() bool {
@@ -135,16 +111,9 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 
 	// The app exits and the supervisor goes on to the shutdown, which
 	// fails without CAP_SYS_BOOT.
-	if err := os.WriteFile(release, nil, 0o600); err != nil {
-		t.Fatalf("release the app: %v", err)
-	}
-	select {
-	case <-exited:
-	case <-time.After(testDeadline):
-		t.Fatalf("the supervisor did not leave after the app exited")
-	}
-	if !strings.Contains(log.String(), "reboot") {
-		t.Errorf("the supervisor did not reach the reboot; log:\n%s", log.String())
+	log := shutdown()
+	if !strings.Contains(log, "reboot") {
+		t.Errorf("the supervisor did not reach the reboot; log:\n%s", log)
 	}
 
 	// The agent was asked to exit: it stops accepting connections.
@@ -261,9 +230,7 @@ func limitOf(t *testing.T, table, name string) (soft, hard string) {
 func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 	requireNoReboot(t)
 	dir := t.TempDir()
-	cfg := filepath.Join(dir, "urunit.conf")
 	marker := filepath.Join(dir, "marker")
-	release := filepath.Join(dir, "release")
 	sock := agentSocketPath(t)
 
 	conf := urunitconf.Config{
@@ -277,31 +244,9 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 			},
 		},
 	}.String()
-	if err := os.WriteFile(cfg, []byte(conf), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
 	script := `cat /proc/self/limits > "$1.tmp" && mv "$1.tmp" "$1"; ` +
 		`while [ ! -e "$2" ]; do sleep 0.05; done`
-	cmd := exec.Command(agentBin, "/bin/sh", "-c", script, "sh", marker, release)
-	cmd.Env = append(os.Environ(),
-		"URUNIT_MODE=supervise",
-		"URUNIT_CONFIG="+cfg,
-		"URUNIT_STAGED_BIN="+agentBin,
-		"URUNIT_AGENT_TRANSPORT=unix:"+sock)
-	var log strings.Builder
-	cmd.Stderr = &log
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start supervisor: %v", err)
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		if t.Failed() {
-			t.Logf("supervisor log:\n%s", log.String())
-		}
-	})
+	pid, shutdown := startSupervisor(t, dir, sock, conf, script)
 
 	// The application runs under the limits.
 	if !waitFor(testDeadline, func() bool {
@@ -327,7 +272,7 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 	stdout, stderr, code := runSession(t, conn, 1, agentproto.OpenRequest{
 		Argv: []string{"/bin/sh", "-c",
 			`cat /proc/self/limits; echo ===; cat /proc/$PPID/limits; echo ===; cat /proc/` +
-				strconv.Itoa(cmd.Process.Pid) + `/limits`},
+				strconv.Itoa(pid) + `/limits`},
 	})
 	if code != 0 {
 		t.Fatalf("limits session: exit %d, stderr %q", code, stderr)
@@ -368,14 +313,7 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 	}
 	_ = conn.Close()
 
-	if err := os.WriteFile(release, nil, 0o600); err != nil {
-		t.Fatalf("release the app: %v", err)
-	}
-	select {
-	case <-exited:
-	case <-time.After(testDeadline):
-		t.Fatalf("the supervisor did not leave after the app exited")
-	}
+	shutdown()
 }
 
 // TestSupervisorKeepsProcMount checks that loading a configuration leaves
@@ -434,4 +372,51 @@ func TestSupervisorKeepsProcMount(t *testing.T) {
 	if got, want := procMounts(out), procMounts(before); got == 0 || got != want {
 		t.Errorf("app saw %d /proc mounts, want %d\nsupervisor log:\n%s", got, want, exit.Stderr)
 	}
+}
+
+// startSupervisor runs a shell script with the marker and release paths as
+// $1 and $2. It returns the supervisor PID and a function that releases the
+// app, waits for shutdown and returns the supervisor log.
+func startSupervisor(t *testing.T, dir, sock, conf, script string) (int, func() string) {
+	t.Helper()
+	cfg := filepath.Join(dir, "urunit.conf")
+	marker := filepath.Join(dir, "marker")
+	release := filepath.Join(dir, "release")
+	if err := os.WriteFile(cfg, []byte(conf), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cmd := exec.Command(agentBin, "/bin/sh", "-c", script, "sh", marker, release)
+	cmd.Env = append(os.Environ(),
+		"URUNIT_MODE=supervise",
+		"URUNIT_CONFIG="+cfg,
+		"URUNIT_STAGED_BIN="+agentBin,
+		"URUNIT_AGENT_TRANSPORT=unix:"+sock)
+	var log strings.Builder
+	cmd.Stderr = &log
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start supervisor: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		if t.Failed() {
+			t.Logf("supervisor log:\n%s", log.String())
+		}
+	})
+
+	shutdown := func() string {
+		t.Helper()
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Fatalf("release the app: %v", err)
+		}
+		select {
+		case <-exited:
+		case <-time.After(testDeadline):
+			t.Fatalf("the supervisor did not leave after the app exited")
+		}
+		return log.String()
+	}
+	return cmd.Process.Pid, shutdown
 }
