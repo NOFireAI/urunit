@@ -36,6 +36,7 @@ import (
 
 	"github.com/NOFireAI/urunit/go/agentproto"
 	"github.com/NOFireAI/urunit/go/urunitconf"
+	"golang.org/x/sys/unix"
 )
 
 // capSysBoot is the capability number of CAP_SYS_BOOT.
@@ -73,7 +74,6 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 	requireNoReboot(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "marker")
-	sock := agentSocketPath(t)
 
 	// The configuration is what a runtime writes: NUL-terminated records, a
 	// value with a new line and a variable that starts with the end marker.
@@ -83,7 +83,7 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 	}.String()
 	script := `printf '%s|%s|%s|%s|%s' "$SUPERVISED" "$MULTI" "$UEE_MODE" "$LAST" "$(pwd)" > "$1.tmp" && mv "$1.tmp" "$1"; ` +
 		`while [ ! -e "$2" ]; do sleep 0.05; done; exit 3`
-	_, shutdown := startSupervisor(t, dir, sock, conf, script)
+	_, conn, shutdown := startSupervisor(t, dir, conf, script)
 
 	// The app runs with the environment of the configuration.
 	if !waitFor(testDeadline, func() bool {
@@ -101,7 +101,6 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 	}
 
 	// The agent runs next to the app and serves exec sessions.
-	conn := dialAgent(t, sock)
 	stdout, _, code := runSession(t, conn, 1, agentproto.OpenRequest{
 		Argv: []string{"/bin/sh", "-c", "echo agent-up"},
 	})
@@ -115,18 +114,6 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 	log := shutdown()
 	if !strings.Contains(log, "reboot") {
 		t.Errorf("the supervisor did not reach the reboot; log:\n%s", log)
-	}
-
-	// The agent was asked to exit: it stops accepting connections.
-	if !waitFor(5*time.Second, func() bool {
-		c, err := net.Dial("unix", sock)
-		if err != nil {
-			return true
-		}
-		_ = c.Close()
-		return false
-	}) {
-		t.Errorf("the agent still accepts connections after the app exited")
 	}
 }
 
@@ -232,7 +219,6 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 	requireNoReboot(t)
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "marker")
-	sock := agentSocketPath(t)
 
 	conf := urunitconf.Config{
 		Proc: urunitconf.Process{
@@ -247,7 +233,7 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 	}.String()
 	script := `cat /proc/self/limits > "$1.tmp" && mv "$1.tmp" "$1"; ` +
 		`while [ ! -e "$2" ]; do sleep 0.05; done`
-	pid, shutdown := startSupervisor(t, dir, sock, conf, script)
+	pid, conn, shutdown := startSupervisor(t, dir, conf, script)
 
 	// The application runs under the limits.
 	if !waitFor(testDeadline, func() bool {
@@ -269,7 +255,6 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 
 	// An exec session runs under the limits too. Its parent is the agent,
 	// which, like the supervisor, keeps its own.
-	conn := dialAgent(t, sock)
 	stdout, stderr, code := runSession(t, conn, 1, agentproto.OpenRequest{
 		Argv: []string{"/bin/sh", "-c",
 			`cat /proc/self/limits; echo ===; cat /proc/$PPID/limits; echo ===; cat /proc/` +
@@ -375,13 +360,71 @@ func TestSupervisorKeepsProcMount(t *testing.T) {
 	}
 }
 
+// agentPidfd keeps a handle to the agent even if the supervisor exits first.
+// The agent itself listens on the Unix socket, in its own process group.
+func agentPidfd(t *testing.T, conn *net.UnixConn) int {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatalf("agent socket: %v", err)
+	}
+	var pidfd int
+	var peerErr error
+	err = raw.Control(func(fd uintptr) {
+		pidfd, peerErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+		if errors.Is(peerErr, unix.ENOPROTOOPT) {
+			// Before Linux 6.5 the socket only supplies the peer PID.
+			var cred *unix.Ucred
+			cred, peerErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+			if peerErr == nil {
+				pidfd, peerErr = unix.PidfdOpen(int(cred.Pid), 0)
+			}
+		}
+	})
+	if err != nil || peerErr != nil {
+		t.Fatalf("get agent pidfd: %v", errors.Join(err, peerErr))
+	}
+	return pidfd
+}
+
+func killAgent(t *testing.T, pidfd int) {
+	t.Helper()
+	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		t.Errorf("kill agent: %v", err)
+	}
+}
+
+// checkAgentExit checks the agent itself because WaitDelay can close the
+// stderr pipe and let cmd.Wait return while the agent is still alive.
+func checkAgentExit(t *testing.T, pidfd int) {
+	t.Helper()
+	defer unix.Close(pidfd)
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}} //nolint:gosec // G115: Linux file descriptors fit in a signed int.
+	exited := func() bool {
+		_, err := unix.Poll(fds, 0)
+		if err != nil && !errors.Is(err, unix.EINTR) {
+			t.Fatalf("poll agent pidfd: %v", err)
+		}
+		return fds[0].Revents&(unix.POLLIN|unix.POLLHUP) != 0
+	}
+	if waitFor(5*time.Second, exited) {
+		return
+	}
+	t.Error("the agent is still running after supervisor shutdown")
+	killAgent(t, pidfd)
+	if !waitFor(2*time.Second, exited) {
+		t.Error("timed out waiting for the agent after SIGKILL")
+	}
+}
+
 const supervisorGrace = 2 * time.Second
 
 // startSupervisor runs a shell script with the marker and release paths as
-// $1 and $2. It returns the supervisor PID and a function that releases the
-// app, waits for shutdown and returns the supervisor log.
-func startSupervisor(t *testing.T, dir, sock, conf, script string) (int, func() string) {
+// $1 and $2. It returns the supervisor PID, an agent connection and a function
+// that releases the app, waits for shutdown and returns the supervisor log.
+func startSupervisor(t *testing.T, dir, conf, script string) (int, net.Conn, func() string) {
 	t.Helper()
+	sock := agentSocketPath(t)
 	cfg := filepath.Join(dir, "urunit.conf")
 	marker := filepath.Join(dir, "marker")
 	release := filepath.Join(dir, "release")
@@ -409,9 +452,10 @@ func startSupervisor(t *testing.T, dir, sock, conf, script string) (int, func() 
 		close(exited)
 	}()
 
+	agentFD := -1
 	// Run the same shutdown on early test failure, before the temp dir is removed.
 	shutdown := sync.OnceValue(func() string {
-		if !stopSupervisor(t, cmd, release, exited) {
+		if !stopSupervisor(t, cmd, release, agentFD, exited) {
 			// Wait may still be copying stderr into log.
 			return ""
 		}
@@ -419,16 +463,23 @@ func startSupervisor(t *testing.T, dir, sock, conf, script string) (int, func() 
 	})
 	t.Cleanup(func() {
 		output := shutdown()
+		if agentFD >= 0 {
+			checkAgentExit(t, agentFD)
+		}
 		if t.Failed() {
 			t.Logf("supervisor log:\n%s", output)
 		}
 	})
-	return cmd.Process.Pid, shutdown
+
+	// Register shutdown before dialing so a failed connection still releases the app.
+	conn := dialAgent(t, sock)
+	agentFD = agentPidfd(t, conn.(*net.UnixConn))
+	return cmd.Process.Pid, conn, shutdown
 }
 
 // stopSupervisor releases the app and escalates to SIGTERM and SIGKILL if
 // shutdown stalls. It reports whether cmd.Wait finished so the log is safe to read.
-func stopSupervisor(t *testing.T, cmd *exec.Cmd, release string, exited <-chan struct{}) bool {
+func stopSupervisor(t *testing.T, cmd *exec.Cmd, release string, agentFD int, exited <-chan struct{}) bool {
 	t.Helper()
 	wait := func(timeout time.Duration) bool {
 		select {
@@ -458,6 +509,10 @@ func stopSupervisor(t *testing.T, cmd *exec.Cmd, release string, exited <-chan s
 	t.Error("supervisor did not exit after SIGTERM, forcing shutdown")
 	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		t.Errorf("kill supervisor: %v", err)
+	}
+	// The supervisor can no longer stop the agent when it reaps the app.
+	if agentFD >= 0 {
+		killAgent(t, agentFD)
 	}
 	if !wait(2 * supervisorGrace) {
 		t.Error("timed out waiting for the supervisor after SIGKILL")
