@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -374,6 +375,8 @@ func TestSupervisorKeepsProcMount(t *testing.T) {
 	}
 }
 
+const supervisorGrace = 2 * time.Second
+
 // startSupervisor runs a shell script with the marker and release paths as
 // $1 and $2. It returns the supervisor PID and a function that releases the
 // app, waits for shutdown and returns the supervisor log.
@@ -394,29 +397,71 @@ func startSupervisor(t *testing.T, dir, sock, conf, script string) (int, func() 
 		"URUNIT_AGENT_TRANSPORT=unix:"+sock)
 	var log strings.Builder
 	cmd.Stderr = &log
+	// A surviving child may hold the stderr pipe open after the supervisor exits.
+	cmd.WaitDelay = supervisorGrace
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start supervisor: %v", err)
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		if t.Failed() {
-			t.Logf("supervisor log:\n%s", log.String())
-		}
-	})
 
-	shutdown := func() string {
-		t.Helper()
-		if err := os.WriteFile(release, nil, 0o600); err != nil {
-			t.Fatalf("release the app: %v", err)
-		}
-		select {
-		case <-exited:
-		case <-time.After(testDeadline):
-			t.Fatalf("the supervisor did not leave after the app exited")
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait() // The final reboot fails without CAP_SYS_BOOT.
+		close(exited)
+	}()
+
+	// Run the same shutdown on early test failure, before the temp dir is removed.
+	shutdown := sync.OnceValue(func() string {
+		if !stopSupervisor(t, cmd, release, exited) {
+			// Wait may still be copying stderr into log.
+			return ""
 		}
 		return log.String()
-	}
+	})
+	t.Cleanup(func() {
+		output := shutdown()
+		if t.Failed() {
+			t.Logf("supervisor log:\n%s", output)
+		}
+	})
 	return cmd.Process.Pid, shutdown
+}
+
+// stopSupervisor releases the app and escalates to SIGTERM and SIGKILL if
+// shutdown stalls. It reports whether cmd.Wait finished so the log is safe to read.
+func stopSupervisor(t *testing.T, cmd *exec.Cmd, release string, exited <-chan struct{}) bool {
+	t.Helper()
+	wait := func(timeout time.Duration) bool {
+		select {
+		case <-exited:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Errorf("release the app: %v", err)
+	} else if wait(testDeadline) {
+		return true
+	} else {
+		t.Error("the supervisor did not exit after releasing the app")
+	}
+
+	// The supervisor forwards SIGTERM to the app, then stops the agent.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("signal supervisor: %v", err)
+	}
+	if wait(supervisorGrace) {
+		return true
+	}
+
+	t.Error("supervisor did not exit after SIGTERM, forcing shutdown")
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("kill supervisor: %v", err)
+	}
+	if !wait(2 * supervisorGrace) {
+		t.Error("timed out waiting for the supervisor after SIGKILL")
+		return false
+	}
+	return true
 }
