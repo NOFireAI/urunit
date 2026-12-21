@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,31 +40,90 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// capSysBoot is the capability number of CAP_SYS_BOOT.
-const capSysBoot = 22
-
-// requireNoReboot skips the test when this process holds CAP_SYS_BOOT.
-func requireNoReboot(t *testing.T) {
+// supervisorCaps distinguishes what the test can do now from what the
+// supervisor might be able to do after exec.
+func supervisorCaps(t *testing.T) (effective, potential uint64) {
 	t.Helper()
-	b, err := os.ReadFile("/proc/self/status")
+	b, err := os.ReadFile("/proc/thread-self/status")
 	if err != nil {
 		t.Skipf("cannot read the capabilities: %v", err)
 	}
-	for _, l := range strings.Split(string(b), "\n") {
-		v, ok := strings.CutPrefix(l, "CapEff:")
-		if !ok {
-			continue
+	read := func(field string) uint64 {
+		t.Helper()
+		for line := range strings.Lines(string(b)) {
+			if v, ok := strings.CutPrefix(line, field); ok {
+				caps, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+				if err != nil {
+					t.Skipf("cannot parse %q: %v", line, err)
+				}
+				return caps
+			}
 		}
-		caps, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
-		if err != nil {
-			t.Skipf("cannot parse %q: %v", l, err)
-		}
-		if caps&(1<<capSysBoot) != 0 {
-			t.Skip("CAP_SYS_BOOT is held: the supervisor would reboot")
-		}
-		return
+		t.Skipf("no %s in /proc/thread-self/status", field)
+		return 0
 	}
-	t.Skip("no CapEff line in /proc/self/status")
+	effective = read("CapEff:")
+	potential = effective
+	if os.Geteuid() == 0 {
+		// Root can regain capabilities from the bounding set on exec.
+		potential |= read("CapBnd:")
+	}
+	return effective, potential
+}
+
+// setupSupervisor returns the binary and a directory shared by the test
+// and the supervisor. Mount /tmp before creating any files in it.
+func setupSupervisor(t *testing.T) (bin, dir string) {
+	t.Helper()
+	effective, potential := supervisorCaps(t)
+	if potential&(1<<unix.CAP_SYS_BOOT) != 0 {
+		t.Skip("the supervisor could reboot with CAP_SYS_BOOT")
+	}
+	bin, err := filepath.Abs(agentBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if potential&(1<<unix.CAP_SYS_ADMIN) != 0 {
+		if effective&(1<<unix.CAP_SYS_ADMIN) == 0 {
+			t.Skip("the supervisor may gain CAP_SYS_ADMIN, but the test cannot isolate its mounts")
+		}
+		bin = privateSupervisorMounts(t, bin)
+	}
+	return bin, t.TempDir()
+}
+
+// privateSupervisorMounts is the equivalent of unshare -m followed by
+// mounting a tmpfs on /tmp. Return a path to urunit inside the namespace.
+func privateSupervisorMounts(t *testing.T, bin string) string {
+	t.Helper()
+	check := func(op string, err error) {
+		t.Helper()
+		if errors.Is(err, unix.EPERM) {
+			t.Skipf("cannot isolate supervisor mounts: %s: %v", op, err)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+	}
+
+	// Mount namespaces belong to threads. Keep this test and its cleanups
+	// on one thread and let Go retire it when the test goroutine exits.
+	runtime.LockOSThread()
+	check("unshare mount namespace", unix.Unshare(unix.CLONE_NEWNS))
+	check("make mounts private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
+
+	// URUNIT_BIN itself may be under /tmp.
+	binary, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("mount private /tmp", unix.Mount("tmpfs", "/tmp", "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=1777"))
+	t.Setenv("TMPDIR", "/tmp")
+	bin = "/tmp/urunit"
+	if err := os.WriteFile(bin, binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return bin
 }
 
 // TestSupervisorRunsAppAndAgent checks the supervisor end to end: it reads
@@ -71,8 +131,7 @@ func requireNoReboot(t *testing.T) {
 // environment of the configuration, and asks the agent to exit once the app
 // has exited.
 func TestSupervisorRunsAppAndAgent(t *testing.T) {
-	requireNoReboot(t)
-	dir := t.TempDir()
+	bin, dir := setupSupervisor(t)
 	marker := filepath.Join(dir, "marker")
 
 	// The configuration is what a runtime writes: NUL-terminated records, a
@@ -83,7 +142,7 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 	}.String()
 	script := `printf '%s|%s|%s|%s|%s' "$SUPERVISED" "$MULTI" "$UEE_MODE" "$LAST" "$(pwd)" > "$1.tmp" && mv "$1.tmp" "$1"; ` +
 		`while [ ! -e "$2" ]; do sleep 0.05; done; exit 3`
-	_, conn, shutdown := startSupervisor(t, dir, conf, script)
+	_, conn, shutdown := startSupervisor(t, bin, dir, conf, script)
 
 	// The app runs with the environment of the configuration.
 	if !waitFor(testDeadline, func() bool {
@@ -120,12 +179,11 @@ func TestSupervisorRunsAppAndAgent(t *testing.T) {
 // TestSupervisorWithoutAgent checks that no agent runs when the staged
 // binary is missing, and that the app still starts.
 func TestSupervisorWithoutAgent(t *testing.T) {
-	requireNoReboot(t)
-	dir := t.TempDir()
+	bin, dir := setupSupervisor(t)
 	marker := filepath.Join(dir, "marker")
 	sock := agentSocketPath(t)
 
-	cmd := exec.Command(agentBin, "/bin/sh", "-c", `echo ran > "$1"`, "sh", marker)
+	cmd := exec.Command(bin, "/bin/sh", "-c", `echo ran > "$1"`, "sh", marker)
 	cmd.Env = append(os.Environ(),
 		"URUNIT_MODE=supervise",
 		"URUNIT_STAGED_BIN="+filepath.Join(dir, "missing"),
@@ -142,12 +200,7 @@ func TestSupervisorWithoutAgent(t *testing.T) {
 // TestSupervisorAgentProcMounts checks that loading the agent's limits
 // doesn't add a /proc mount to the application's mount namespace.
 func TestSupervisorAgentProcMounts(t *testing.T) {
-	requireNoReboot(t)
-	dir := t.TempDir()
-	bin, err := filepath.Abs(agentBin)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bin, dir := setupSupervisor(t)
 	conf := "UCS\x00RLIMIT:RLIMIT_NOFILE:64:128\x00UCE\x00"
 	if err := os.WriteFile(filepath.Join(dir, "urunit.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
@@ -158,7 +211,6 @@ func TestSupervisorAgentProcMounts(t *testing.T) {
 		cmd := exec.Command(bin, "/bin/cat", "/proc/self/mountinfo")
 		// Start each run with the same mounts and keep changes private.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS}
-		// Relative paths stay accessible even if urunit mounts a tmpfs on /tmp.
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"URUNIT_MODE=supervise",
@@ -216,8 +268,7 @@ func limitOf(t *testing.T, table, name string) (soft, hard string) {
 // the agent, as runc applies them to the container process only. A session
 // that runs out of CPU time is killed, and the agent goes on serving sessions.
 func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
-	requireNoReboot(t)
-	dir := t.TempDir()
+	bin, dir := setupSupervisor(t)
 	marker := filepath.Join(dir, "marker")
 
 	conf := urunitconf.Config{
@@ -233,7 +284,7 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 	}.String()
 	script := `cat /proc/self/limits > "$1.tmp" && mv "$1.tmp" "$1"; ` +
 		`while [ ! -e "$2" ]; do sleep 0.05; done`
-	pid, conn, shutdown := startSupervisor(t, dir, conf, script)
+	pid, conn, shutdown := startSupervisor(t, bin, dir, conf, script)
 
 	// The application runs under the limits.
 	if !waitFor(testDeadline, func() bool {
@@ -305,12 +356,7 @@ func TestSupervisorLimitsTheContainerOnly(t *testing.T) {
 // TestSupervisorKeepsProcMount checks that loading a configuration leaves
 // the app with the same number of /proc mounts it inherited.
 func TestSupervisorKeepsProcMount(t *testing.T) {
-	requireNoReboot(t)
-	dir := t.TempDir()
-	bin, err := filepath.Abs(agentBin)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bin, dir := setupSupervisor(t)
 	conf := urunitconf.Config{
 		Proc: urunitconf.Process{
 			UID:     uint32(os.Getuid()), //nolint:gosec // G115: Linux uids are 32-bit
@@ -322,15 +368,13 @@ func TestSupervisorKeepsProcMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const mountinfo = "/proc/self/mountinfo"
-	before, err := os.ReadFile(mountinfo)
+	before, err := os.ReadFile("/proc/thread-self/mountinfo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "/bin/cat", mountinfo)
+	cmd := exec.Command(bin, "/bin/cat", "/proc/self/mountinfo")
 	// Keep the supervisor's mounts private to this run.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Unshareflags: syscall.CLONE_NEWNS}
-	// The relative config path stays accessible even if urunit mounts /tmp.
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"URUNIT_MODE=supervise",
@@ -422,7 +466,7 @@ const supervisorGrace = 2 * time.Second
 // startSupervisor runs a shell script with the marker and release paths as
 // $1 and $2. It returns the supervisor PID, an agent connection and a function
 // that releases the app, waits for shutdown and returns the supervisor log.
-func startSupervisor(t *testing.T, dir, conf, script string) (int, net.Conn, func() string) {
+func startSupervisor(t *testing.T, bin, dir, conf, script string) (int, net.Conn, func() string) {
 	t.Helper()
 	sock := agentSocketPath(t)
 	cfg := filepath.Join(dir, "urunit.conf")
@@ -432,11 +476,11 @@ func startSupervisor(t *testing.T, dir, conf, script string) (int, net.Conn, fun
 		t.Fatalf("write config: %v", err)
 	}
 
-	cmd := exec.Command(agentBin, "/bin/sh", "-c", script, "sh", marker, release)
+	cmd := exec.Command(bin, "/bin/sh", "-c", script, "sh", marker, release)
 	cmd.Env = append(os.Environ(),
 		"URUNIT_MODE=supervise",
 		"URUNIT_CONFIG="+cfg,
-		"URUNIT_STAGED_BIN="+agentBin,
+		"URUNIT_STAGED_BIN="+bin,
 		"URUNIT_AGENT_TRANSPORT=unix:"+sock)
 	var log strings.Builder
 	cmd.Stderr = &log
