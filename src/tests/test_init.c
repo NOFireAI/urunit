@@ -397,6 +397,10 @@ static void free_argv(char **argv)
 #define MOVE_MOUNTS                                                    \
 	"mkdir_p /newroot/dev 755",                                    \
 	"mount /dev /newroot/dev - move -",                            \
+	"symlink /proc/self/fd /newroot/dev/fd",                       \
+	"symlink /proc/self/fd/0 /newroot/dev/stdin",                  \
+	"symlink /proc/self/fd/1 /newroot/dev/stdout",                 \
+	"symlink /proc/self/fd/2 /newroot/dev/stderr",                 \
 	"mkdir_p /newroot/dev/pts 755",                                \
 	"mkdir_p /newroot/dev/shm 755",                                \
 	"mount devpts /newroot/dev/pts devpts nosuid,noexec "          \
@@ -1493,6 +1497,24 @@ static void test_embed_wait_ready(void)
 	close(fds[1]);
 }
 
+// An image that uses none of the /dev links boots without them, so one that
+// cannot be made is logged and the rest are still tried.
+static void test_dev_links_fail(void)
+{
+	char *argv[] = { "/init", "/bin/true", NULL };
+	char **out = NULL;
+	int out_argc = 0;
+
+	fake_reset();
+	fake_fail[0] = "symlink /proc/self/fd /newroot/dev/fd";
+	CHECK_EQ_INT(init_run(&fake_ops, 2, argv, VZ_CMDLINE,
+			      &out_argc, &out), 0);
+	CHECK(strstr(fake_console, "could not link /newroot/dev/fd") != NULL);
+	CHECK(strstr(fake_console, "/newroot/dev/stdin") == NULL);
+	CHECK(strstr(fake_calls, "symlink /proc/self/fd/2 /newroot/dev/stderr") != NULL);
+	free_argv(out);
+}
+
 int run_init_tests(void)
 {
 	int start = harness_failures;
@@ -1505,6 +1527,7 @@ int run_init_tests(void)
 	test_init_hull_block_no_root();
 	test_vz_direct();
 	test_default_hosts();
+	test_dev_links_fail();
 	test_set_hostname();
 	test_overlay_markers();
 	test_dev_by_serial();

@@ -62,7 +62,8 @@
 //   /urunc-mounts      virtiofs mounts
 //   /run/urunc         copy of this binary, an urunit-agent symlink and a
 //                      copy of /urunit.conf, which URUNIT_CONFIG names
-//   /dev /proc /sys    moved into /newroot, with devpts and /dev/shm
+//   /dev /proc /sys    moved into /newroot, with devpts, /dev/shm and the
+//                      links to /proc/self/fd, logged when one fails
 //   cgroup2            /newroot/sys/fs/cgroup, logged when it fails
 //   URUNIT_POWEROFF    set with hull's files, unless already set
 //   command            /urunc-cmd or argv, bare names looked up in /newroot
@@ -979,6 +980,31 @@ static void init_default_hosts(const struct init_ctx *c)
 	ops->chmod(INIT_NEWROOT "/etc/hosts", 0644);
 }
 
+// Links /dev/fd and the standard streams to /proc/self/fd. An OCI runtime
+// makes these in every container and devtmpfs has none of them, so an image
+// takes them for granted: a shell's <(...) opens /dev/fd/63, and an image
+// that logs to /dev/stdout would write a regular file there instead. An
+// image that uses none of them boots on without one.
+static void init_dev_links(const struct init_ctx *c)
+{
+	static const struct {
+		const char *target;
+		const char *path;
+	} links[] = {
+		{ "/proc/self/fd", INIT_NEWROOT "/dev/fd" },
+		{ "/proc/self/fd/0", INIT_NEWROOT "/dev/stdin" },
+		{ "/proc/self/fd/1", INIT_NEWROOT "/dev/stdout" },
+		{ "/proc/self/fd/2", INIT_NEWROOT "/dev/stderr" },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+		if (c->ops->symlink(links[i].target, links[i].path) != 0)
+			init_log(c, "could not link %s to %s: %s",
+				 links[i].path, links[i].target,
+				 strerror(errno));
+}
+
 static int init_move_mounts(const struct init_ctx *c)
 {
 	const struct sysops *ops = c->ops;
@@ -999,6 +1025,7 @@ static int init_move_mounts(const struct init_ctx *c)
 			return 1;
 		if (i != 0)
 			continue;
+		init_dev_links(c);
 		// The agent's tty sessions need /dev/pts.
 		ops->mkdir_p(INIT_NEWROOT "/dev/pts", 0755);
 		ops->mkdir_p(INIT_NEWROOT "/dev/shm", 0755);
